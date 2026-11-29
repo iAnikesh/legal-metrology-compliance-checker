@@ -95,10 +95,17 @@ def test_real_rules_dir_loads_and_evaluates():
         "manufacturing_date": "10/2026",
         "mrp": "Rs. 40",
         "consumer_care": "support@example.com",
+        "best_before_date": "12/2026",
+        "is_imported": "false",
     }
     results = run_compliance_check(fields, category="food", as_of=date(2026, 1, 1))
-    assert len(results) == 6
-    assert overall_status(results) == "PASS"
+    assert len(results) == 11
+    by_id = {r["rule_id"]: r["status"] for r in results}
+    for high_id in ("LM-MFR-001", "LM-GNM-001", "LM-NQT-001", "LM-MFD-001", "LM-MRP-001", "LM-CCR-001", "LM-BBD-001"):
+        assert by_id[high_id] == "PASS"
+    for manual_id in ("LM-PDP-001", "LM-LTS-001", "LM-LEG-001", "LM-ALT-001"):
+        assert by_id[manual_id] == "NEEDS_REVIEW"
+    assert overall_status(results) == "NEEDS_REVIEW"
 
 
 def test_missing_consumer_care_fails_on_real_rules():

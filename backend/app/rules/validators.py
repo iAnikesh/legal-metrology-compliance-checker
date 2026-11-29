@@ -48,6 +48,15 @@ def validate_field(
         return _validate_field_present(value, confidence)
     if validation_type == "regex_match":
         return _validate_regex_match(value, confidence, validation_cfg)
+    if validation_type == "manual_review":
+        return {
+            "status": "NEEDS_REVIEW",
+            "message": validation_cfg.get(
+                "reason",
+                "Cannot be reliably automated from available evidence. Manual inspection required.",
+            ),
+            "confidence": confidence,
+        }
 
     # Unknown validator type — cannot reliably automate.
     return {

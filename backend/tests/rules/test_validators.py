@@ -52,3 +52,13 @@ def test_regex_match_no_pattern():
 def test_unknown_validation_type():
     result = validate_field("value", None, {"type": "unsupported_type"})
     assert result["status"] == "NEEDS_REVIEW"
+
+
+def test_manual_review_returns_needs_review_with_reason():
+    result = validate_field(
+        "anything",
+        0.99,
+        {"type": "manual_review", "reason": "Manual inspection required."},
+    )
+    assert result["status"] == "NEEDS_REVIEW"
+    assert result["message"] == "Manual inspection required."

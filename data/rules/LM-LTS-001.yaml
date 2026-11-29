@@ -1,0 +1,18 @@
+id: LM-LTS-001
+rule_number: "8"
+description: Letter and numeral size must meet minimum height requirements.
+category:
+  - food
+field: letter_size
+validation:
+  type: manual_review
+  reason: Physical font height in millimetres cannot be reliably measured from uncalibrated label images. Manual inspection required.
+effective_from: "2011-04-01"
+effective_to: null
+source:
+  name: Legal Metrology (Packaged Commodities) Rules, 2011
+  url: ""
+approval:
+  status: approved
+  approved_by: null
+version: "1.0"
