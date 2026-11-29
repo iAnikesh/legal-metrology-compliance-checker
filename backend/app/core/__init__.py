@@ -1,0 +1,3 @@
+"""
+FoodScan Backend — Root package.
+"""

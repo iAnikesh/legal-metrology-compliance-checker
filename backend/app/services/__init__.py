@@ -1,0 +1,3 @@
+"""
+FoodScan Backend — Services package.
+"""
