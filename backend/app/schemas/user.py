@@ -9,8 +9,11 @@ class UserBase(BaseModel):
     full_name: Optional[str] = None
 
 
-class UserCreate(UserBase):
+class UserCreate(BaseModel):
+    email: EmailStr
     password: str
+    full_name: Optional[str] = None
+    name: Optional[str] = None
 
     @field_validator("password")
     @classmethod
@@ -25,8 +28,16 @@ class UserUpdate(BaseModel):
     email: Optional[EmailStr] = None
 
 
+class UserAuthInfo(BaseModel):
+    id: str
+    name: str
+    email: EmailStr
+    role: UserRole
+
+
 class UserResponse(UserBase):
     id: str
+    name: Optional[str] = None
     role: UserRole
     is_active: bool
     created_at: datetime
@@ -35,11 +46,20 @@ class UserResponse(UserBase):
     model_config = {"from_attributes": True}
 
 
+class RegisterResponse(UserResponse):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: UserAuthInfo
+
+
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
     expires_in: int  # seconds
+    user: UserAuthInfo
 
 
 class TokenPayload(BaseModel):

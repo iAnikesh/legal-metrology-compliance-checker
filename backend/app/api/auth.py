@@ -1,11 +1,10 @@
 """
 Authentication routes — /api/v1/auth
 """
-from datetime import timedelta
-from typing import Annotated
+import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
@@ -18,9 +17,15 @@ from backend.app.core.security import (
 from backend.app.core.permissions import UserRole, require_roles
 from backend.app.database.session import get_db
 from backend.app.models.user import User
-from backend.app.schemas.user import UserCreate, UserResponse, UserUpdate, TokenResponse
+from backend.app.schemas.user import (
+    RegisterResponse,
+    TokenResponse,
+    UserAuthInfo,
+    UserCreate,
+    UserResponse,
+    UserUpdate,
+)
 from backend.app.services.audit_service import AuditService
-import uuid
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -32,7 +37,40 @@ def _get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+def _to_user_auth_info(user: User) -> UserAuthInfo:
+    role_val = user.role if isinstance(user.role, UserRole) else UserRole(user.role)
+    return UserAuthInfo(
+        id=user.id,
+        name=user.full_name or user.email.split("@")[0],
+        email=user.email,
+        role=role_val,
+    )
+
+
+async def _extract_login_credentials(request: Request) -> tuple[Optional[str], Optional[str]]:
+    """Support both JSON ({email, password}) and OAuth2 form ({username, password})."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict):
+            email = body.get("email") or body.get("username")
+            password = body.get("password")
+            return (str(email).strip() if email else None, str(password) if password is not None else None)
+        return None, None
+
+    form = await request.form()
+    username = form.get("username") or form.get("email")
+    password = form.get("password")
+    return (
+        str(username).strip() if username else None,
+        str(password) if password is not None else None,
+    )
+
+
+@router.post("/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED)
 def register(
     payload: UserCreate,
     request: Request,
@@ -44,11 +82,12 @@ def register(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",
         )
+    display_name = payload.full_name or payload.name or payload.email.split("@")[0]
     user = User(
         id=str(uuid.uuid4()),
         email=payload.email,
         hashed_password=hash_password(payload.password),
-        full_name=payload.full_name,
+        full_name=display_name,
         role=UserRole.PUBLIC,
     )
     db.add(user)
@@ -64,18 +103,44 @@ def register(
         user_agent=request.headers.get("User-Agent"),
     )
     db.commit()
-    return user
+
+    access_token = create_access_token(
+        subject=user.id,
+        extra_claims={"role": user.role.value if isinstance(user.role, UserRole) else str(user.role), "email": user.email},
+    )
+    refresh_token = create_refresh_token(subject=user.id)
+
+    return RegisterResponse(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        name=user.full_name,
+        role=user.role,
+        is_active=user.is_active,
+        created_at=user.created_at,
+        updated_at=user.updated_at,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        user=_to_user_auth_info(user),
+    )
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(
+async def login(
     request: Request,
-    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     db: Session = Depends(get_db),
 ):
-    """Login with email/password and receive JWT tokens."""
-    user = db.query(User).filter(User.email == form_data.username).first()
-    if not user or not verify_password(form_data.password, user.hashed_password):
+    """Login with email/password (JSON or OAuth2 form) and receive JWT tokens."""
+    email, password = await _extract_login_credentials(request)
+    if not email or not password:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Email and password are required",
+        )
+
+    user = db.query(User).filter(User.email == email).first()
+    if not user or not verify_password(password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
@@ -87,9 +152,10 @@ def login(
             detail="User account is deactivated",
         )
 
+    role_str = user.role.value if isinstance(user.role, UserRole) else str(user.role)
     access_token = create_access_token(
         subject=user.id,
-        extra_claims={"role": user.role, "email": user.email},
+        extra_claims={"role": role_str, "email": user.email},
     )
     refresh_token = create_refresh_token(subject=user.id)
 
@@ -107,6 +173,7 @@ def login(
         access_token=access_token,
         refresh_token=refresh_token,
         expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        user=_to_user_auth_info(user),
     )
 
 

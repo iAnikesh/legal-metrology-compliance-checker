@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.core.config import settings
 import backend.app.database.connection as _db_conn
-from backend.app.api import auth, scans, products, review, dashboard
+from backend.app.api import auth, scans, products, review, dashboard, rules
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -43,6 +43,14 @@ async def lifespan(app: FastAPI):
 
     # Create default admin user if not present
     _ensure_admin()
+
+    # Warm up VisionService (PaddleOCR) once at startup where practical
+    try:
+        from backend.app.vision import get_vision_service
+
+        get_vision_service().initialize()
+    except Exception as exc:
+        logger.warning("VisionService startup warmup skipped: %s", exc)
 
     yield  # application is running
 
@@ -153,7 +161,9 @@ def create_application() -> FastAPI:
     app.include_router(scans.router, prefix=API_PREFIX)
     app.include_router(products.router, prefix=API_PREFIX)
     app.include_router(review.router, prefix=API_PREFIX)
+    app.include_router(review.queue_router, prefix=API_PREFIX)
     app.include_router(dashboard.router, prefix=API_PREFIX)
+    app.include_router(rules.router, prefix=API_PREFIX)
 
     return app
 
