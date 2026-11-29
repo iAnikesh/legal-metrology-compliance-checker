@@ -1,0 +1,21 @@
+id: LM-COO-001
+rule_number: "6(1)(h)"
+description: Country of origin must be declared for imported goods.
+category:
+  - food
+field: country_of_origin
+exceptions:
+  - field: is_imported
+    equals: "false"
+validation:
+  type: field_present
+  required: true
+effective_from: "2011-04-01"
+effective_to: null
+source:
+  name: Legal Metrology (Packaged Commodities) Rules, 2011
+  url: ""
+approval:
+  status: approved
+  approved_by: null
+version: "1.0"

@@ -1,0 +1,64 @@
+[
+  {
+    "standardized_name": "Potassium Bromate",
+    "ins_number": null,
+    "synonyms": ["potassium bromate", "INS 924", "E924"],
+    "regulatory_status": [
+      {
+        "region": "india",
+        "status": "NOT_PERMITTED",
+        "source": "Food Safety and Standards (Food Products Standards and Food Additives) Regulations, 2011",
+        "source_url": "",
+        "effective_from": "2011-01-01",
+        "verified_at": "2026-11-29"
+      },
+      {
+        "region": "eu",
+        "status": "NOT_PERMITTED",
+        "source": "EU Food Additives Regulation",
+        "source_url": "",
+        "effective_from": null,
+        "verified_at": "2026-11-29"
+      },
+      {
+        "region": "usa",
+        "status": "REQUIRES_VERIFICATION",
+        "source": "FDA",
+        "source_url": "",
+        "effective_from": null,
+        "verified_at": "2026-11-29"
+      }
+    ]
+  },
+  {
+    "standardized_name": "Titanium Dioxide",
+    "ins_number": "INS 171",
+    "synonyms": ["titanium dioxide", "INS 171", "E171", "CI 77891"],
+    "regulatory_status": [
+      {
+        "region": "india",
+        "status": "PERMITTED",
+        "source": "Food Safety and Standards (Food Products Standards and Food Additives) Regulations, 2011",
+        "source_url": "",
+        "effective_from": "2011-01-01",
+        "verified_at": "2026-11-29"
+      },
+      {
+        "region": "eu",
+        "status": "NOT_PERMITTED",
+        "source": "EU Commission Regulation (EU) 2022/63",
+        "source_url": "",
+        "effective_from": "2022-08-07",
+        "verified_at": "2026-11-29"
+      },
+      {
+        "region": "usa",
+        "status": "REQUIRES_VERIFICATION",
+        "source": "FDA",
+        "source_url": "",
+        "effective_from": null,
+        "verified_at": "2026-11-29"
+      }
+    ]
+  }
+]

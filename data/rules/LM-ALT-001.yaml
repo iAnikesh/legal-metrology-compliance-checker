@@ -1,0 +1,18 @@
+id: LM-ALT-001
+rule_number: "18(2)"
+description: Retail sale price must not be altered, smudged, or overwritten after printing.
+category:
+  - food
+field: price_integrity
+validation:
+  type: manual_review
+  reason: Detecting post-printing price alteration or sticker tampering requires physical inspection. Manual inspection required.
+effective_from: "2011-04-01"
+effective_to: null
+source:
+  name: Legal Metrology (Packaged Commodities) Rules, 2011
+  url: ""
+approval:
+  status: approved
+  approved_by: null
+version: "1.0"
