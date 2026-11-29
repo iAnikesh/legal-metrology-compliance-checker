@@ -15,6 +15,7 @@ def filter_applicable_rules(
     rules: list[dict[str, Any]],
     category: str,
     as_of: date,
+    extracted_fields: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Return rules that apply to the given category and date.
@@ -24,11 +25,13 @@ def filter_applicable_rules(
     - effective_from <= as_of.
     - effective_to is null or >= as_of.
     - approval.status is "approved".
+    - No configured exception matches extracted_fields.
 
     Args:
         rules: Full list of loaded rule dicts.
         category: Product category (e.g. "food").
         as_of: Evaluation date.
+        extracted_fields: Optional extracted fields for exception checking.
 
     Returns:
         Filtered list of applicable rule dicts.
@@ -41,6 +44,8 @@ def filter_applicable_rules(
         if not _date_in_range(rule, as_of):
             continue
         if not _is_approved(rule):
+            continue
+        if _matches_exception(rule, extracted_fields or {}):
             continue
         applicable.append(rule)
 
@@ -81,3 +86,16 @@ def _date_in_range(rule: dict[str, Any], as_of: date) -> bool:
 def _is_approved(rule: dict[str, Any]) -> bool:
     approval = rule.get("approval", {})
     return approval.get("status", "").lower() == "approved"
+
+
+def _matches_exception(rule: dict[str, Any], extracted_fields: dict[str, Any]) -> bool:
+    """Return True if any configured exception matches extracted_fields."""
+    exceptions = rule.get("exceptions") or []
+    for exc in exceptions:
+        field = exc.get("field")
+        if not field or field not in extracted_fields:
+            continue
+        val = str(extracted_fields[field]).strip().lower()
+        if "equals" in exc and val == str(exc["equals"]).strip().lower():
+            return True
+    return False

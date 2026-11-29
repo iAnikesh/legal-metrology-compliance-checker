@@ -39,7 +39,12 @@ def run_compliance_check(
         as_of = date.today()
 
     all_rules = load_all_rules()
-    applicable = filter_applicable_rules(all_rules, category=category, as_of=as_of)
+    applicable = filter_applicable_rules(
+        all_rules,
+        category=category,
+        as_of=as_of,
+        extracted_fields=extracted_fields,
+    )
 
     results: list[dict[str, Any]] = []
     for rule_def in applicable:

@@ -18,7 +18,7 @@ from .screening import screen_ingredients
 logger = logging.getLogger(__name__)
 
 _DEFAULT_ADDITIVES_PATH = (
-    Path(__file__).resolve().parents[4] / "data" / "additives" / "additives.json"
+    Path(__file__).resolve().parents[3] / "data" / "additives" / "additives.json"
 )
 
 

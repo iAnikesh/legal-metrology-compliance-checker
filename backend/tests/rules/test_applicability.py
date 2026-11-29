@@ -67,3 +67,31 @@ def test_future_rule_excluded():
 def test_unsupported_category_returns_empty():
     result = filter_applicable_rules([_APPROVED_FOOD_RULE], category="unknown_cat", as_of=date(2026, 1, 1))
     assert result == []
+
+
+def test_rule_exception_excludes_rule():
+    rule_with_exception = {
+        **_APPROVED_FOOD_RULE,
+        "exceptions": [{"field": "pack_type", "equals": "wholesale"}],
+    }
+    result = filter_applicable_rules(
+        [rule_with_exception],
+        category="food",
+        as_of=date(2026, 1, 1),
+        extracted_fields={"pack_type": "wholesale"},
+    )
+    assert result == []
+
+
+def test_rule_exception_non_matching_keeps_rule():
+    rule_with_exception = {
+        **_APPROVED_FOOD_RULE,
+        "exceptions": [{"field": "pack_type", "equals": "wholesale"}],
+    }
+    result = filter_applicable_rules(
+        [rule_with_exception],
+        category="food",
+        as_of=date(2026, 1, 1),
+        extracted_fields={"pack_type": "retail"},
+    )
+    assert len(result) == 1
