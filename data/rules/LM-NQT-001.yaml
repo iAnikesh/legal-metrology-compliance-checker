@@ -1,0 +1,18 @@
+id: LM-NQT-001
+rule_number: "6(1)(c)"
+description: Net quantity must be declared.
+category:
+  - food
+field: net_quantity
+validation:
+  type: field_present
+  required: true
+effective_from: "2011-04-01"
+effective_to: null
+source:
+  name: Legal Metrology (Packaged Commodities) Rules, 2011
+  url: ""
+approval:
+  status: approved
+  approved_by: null
+version: "1.0"

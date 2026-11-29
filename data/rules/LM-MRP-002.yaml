@@ -1,0 +1,19 @@
+id: LM-MRP-002
+rule_number: "6(1)"
+description: Retail sale price must be declared (Pan Masala amendment).
+category:
+  - food
+  - pan_masala
+field: mrp
+validation:
+  type: field_present
+  required: true
+effective_from: "2026-02-01"
+effective_to: null
+source:
+  name: Legal Metrology (Packaged Commodities) Rules, 2011 — Amendment 2026
+  url: ""
+approval:
+  status: pending
+  approved_by: null
+version: "2.0"
