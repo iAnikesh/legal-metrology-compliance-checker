@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.core.config import settings
 import backend.app.database.connection as _db_conn
-from backend.app.api import auth, scans, products, review, dashboard, rules
+from backend.app.api import auth, scans, products, review, dashboard, rules, reports
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -164,6 +164,7 @@ def create_application() -> FastAPI:
     app.include_router(review.queue_router, prefix=API_PREFIX)
     app.include_router(dashboard.router, prefix=API_PREFIX)
     app.include_router(rules.router, prefix=API_PREFIX)
+    app.include_router(reports.router, prefix=API_PREFIX)
 
     return app
 

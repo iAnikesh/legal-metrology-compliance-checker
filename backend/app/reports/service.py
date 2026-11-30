@@ -117,15 +117,32 @@ def _parse_declarations(extracted_data: Any) -> tuple[list[DeclarationItem], lis
         manual_corrections = {}
 
     raw_fields: dict[str, Any] = {}
-    if isinstance(extracted_data.get("fields"), dict):
+    if isinstance(extracted_data.get("extracted_fields"), dict):
+        raw_fields = dict(extracted_data["extracted_fields"])
+    elif isinstance(extracted_data.get("fields"), dict):
         raw_fields = dict(extracted_data["fields"])
     else:
         for k, v in extracted_data.items():
-            if k in {"ingredients", "raw_ocr_text", "extraction_source", "manual_corrections", "ingredient_results", "images", "quality"}:
+            if k in {
+                "ingredients",
+                "raw_ocr_text",
+                "extraction_source",
+                "manual_corrections",
+                "ingredient_results",
+                "images",
+                "quality",
+                "ocr",
+                "novelty",
+                "dataset_status",
+                "category",
+                "product_name",
+                "extracted_fields",
+                "fields",
+            }:
                 continue
             raw_fields[k] = v
 
-    # Extract ingredient names if stored inside extracted_data["ingredients"]
+    # Extract ingredient names if stored inside extracted_data["ingredients"] or extracted_fields["ingredients"]
     raw_ingredients: list[str] = []
     ing_blob = extracted_data.get("ingredients")
     if isinstance(ing_blob, list):
@@ -138,6 +155,20 @@ def _parse_declarations(extracted_data: Any) -> tuple[list[DeclarationItem], lis
                     raw_ingredients.append(str(val).strip())
     elif isinstance(ing_blob, str) and ing_blob.strip():
         raw_ingredients = [part.strip() for part in ing_blob.split(",") if part.strip()]
+
+    if not raw_ingredients and isinstance(raw_fields.get("ingredients"), dict):
+        ing_entry = raw_fields["ingredients"]
+        ing_val = (
+            ing_entry.get("corrected_value")
+            or ing_entry.get("effective_value")
+            or ing_entry.get("normalized_value")
+            or ing_entry.get("value")
+            or ing_entry.get("ai_value")
+        )
+        if isinstance(ing_val, list):
+            raw_ingredients = [str(p).strip() for p in ing_val if str(p).strip()]
+        elif isinstance(ing_val, str) and ing_val.strip():
+            raw_ingredients = [part.strip() for part in ing_val.split(",") if part.strip()]
 
     # Synthesize combined consumer_care if missing but phone/email/address exist
     if not raw_fields.get("consumer_care"):
@@ -161,6 +192,8 @@ def _parse_declarations(extracted_data: Any) -> tuple[list[DeclarationItem], lis
             val = entry.get("normalized_value") if entry.get("normalized_value") is not None else entry.get("value")
             if val is None:
                 val = entry.get("ai_value")
+            if val is None:
+                val = entry.get("effective_value")
             corrected_val = entry.get("corrected_value") or corrected
             source_text = entry.get("source_text")
             conf = entry.get("confidence")
@@ -364,6 +397,13 @@ class ReportService:
         app_name: Optional[str] = None,
     ) -> None:
         self.db = db
+        if upload_dir is None:
+            try:
+                from ..core.config import settings
+
+                upload_dir = settings.UPLOAD_DIR
+            except Exception:
+                upload_dir = None
         self.upload_dir = upload_dir
         self.app_name = app_name or DEFAULT_APPLICATION_NAME
 
@@ -391,11 +431,13 @@ class ReportService:
 
         declarations, extracted_ing_names = _parse_declarations(extracted_data)
         decl_by_key = {d.field_key: d for d in declarations}
+        ext_dict = extracted_data if isinstance(extracted_data, dict) else {}
 
         # Product info (from Product relationship or fallback to extracted_data)
         product_name = (
             _extract_attr(product_obj, "name")
             or _extract_attr(scan, "product_name")
+            or ext_dict.get("product_name")
             or (decl_by_key["generic_name"].effective_value if "generic_name" in decl_by_key else None)
             or "Unknown Product"
         )
@@ -404,7 +446,11 @@ class ReportService:
             or _extract_attr(scan, "brand")
             or (decl_by_key["manufacturer_name"].effective_value if "manufacturer_name" in decl_by_key else None)
         )
-        category = _extract_attr(product_obj, "category") or _extract_attr(scan, "category")
+        category = (
+            _extract_attr(product_obj, "category")
+            or _extract_attr(scan, "category")
+            or ext_dict.get("category")
+        )
         barcode = _extract_attr(product_obj, "barcode") or _extract_attr(scan, "barcode")
 
         product_info = ProductInfo(
@@ -527,7 +573,7 @@ class ReportService:
                 if isinstance(entry, dict):
                     img_id = str(entry.get("image_id") or f"img-{idx + 1}")
                     label = str(entry.get("panel_type") or entry.get("file_name") or f"Panel {idx + 1}")
-                    orig_p = entry.get("image_path") or entry.get("path")
+                    orig_p = entry.get("image_path") or entry.get("relative_path") or entry.get("path")
                     ann_p = entry.get("annotated_image_path")
                     if orig_p or ann_p:
                         image_specs.append((img_id, label, orig_p, ann_p))
@@ -537,7 +583,11 @@ class ReportService:
         ann_path = _extract_attr(scan, "annotated_image_path")
         file_name = _extract_attr(scan, "file_name")
         if orig_path or ann_path:
-            if not any(spec[2] == orig_path for spec in image_specs):
+            norm_orig = str(orig_path).replace("\\", "/") if orig_path else None
+            if not any(
+                spec[2] and norm_orig and (spec[2] == orig_path or str(spec[2]).replace("\\", "/").endswith(norm_orig))
+                for spec in image_specs
+            ):
                 image_specs.insert(
                     0,
                     (

@@ -28,7 +28,8 @@ def resolve_image_path(
     if not image_path:
         return None
 
-    raw_path = Path(str(image_path))
+    normalized_raw = str(image_path).replace("\\", "/")
+    raw_path = Path(normalized_raw)
 
     # Build candidate search roots
     backend_root = Path(__file__).resolve().parents[2]

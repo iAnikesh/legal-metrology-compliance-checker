@@ -39,6 +39,10 @@ def _require_scan_access(scan_id: str, current_user: User, db: Session):
     return service, scan
 
 
+get_client_ip = _get_client_ip
+require_scan_access = _require_scan_access
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 @router.post("/", status_code=status.HTTP_201_CREATED, include_in_schema=False)
 async def create_scan(
