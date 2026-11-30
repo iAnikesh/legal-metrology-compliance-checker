@@ -56,6 +56,7 @@ export const scanService = {
 
     const { data } = await api.post<SubmitScanResponse>('/scans', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
       onUploadProgress: (evt) => {
         if (onUploadProgress && evt.total) {
           onUploadProgress(Math.round((evt.loaded * 100) / evt.total));

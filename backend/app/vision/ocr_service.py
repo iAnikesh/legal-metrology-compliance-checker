@@ -27,6 +27,8 @@ DEFAULT_TEXTLINE_ORIENTATION = (
     os.getenv("VISION_USE_TEXTLINE_ORIENTATION", "false").lower() == "true"
 )
 DEFAULT_MIN_CONFIDENCE = float(os.getenv("VISION_OCR_MIN_CONFIDENCE", "0.0"))
+DEFAULT_TEXT_DET_LIMIT_TYPE = os.getenv("VISION_TEXT_DET_LIMIT_TYPE", "max")
+DEFAULT_TEXT_DET_LIMIT_SIDE_LEN = int(os.getenv("VISION_TEXT_DET_LIMIT_SIDE_LEN", "1280"))
 
 
 class OCRLineSchema(BaseModel):
@@ -258,16 +260,21 @@ class OCRService:
         ocr_version: str | None = DEFAULT_OCR_VERSION,
         use_textline_orientation: bool = DEFAULT_TEXTLINE_ORIENTATION,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+        text_det_limit_type: str = DEFAULT_TEXT_DET_LIMIT_TYPE,
+        text_det_limit_side_len: int = DEFAULT_TEXT_DET_LIMIT_SIDE_LEN,
         engine_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.lang = lang
         self.ocr_version = ocr_version
         self.use_textline_orientation = use_textline_orientation
         self.min_confidence = float(min_confidence)
+        self.text_det_limit_type = text_det_limit_type
+        self.text_det_limit_side_len = int(text_det_limit_side_len)
         self._engine_factory = engine_factory
         self._engine: Any = None
         self._init_error: str | None = None
         self._init_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
 
     @property
     def is_initialized(self) -> bool:
@@ -323,6 +330,8 @@ class OCRService:
                 "use_doc_orientation_classify": False,
                 "use_doc_unwarping": False,
                 "use_textline_orientation": self.use_textline_orientation,
+                "text_det_limit_type": self.text_det_limit_type,
+                "text_det_limit_side_len": self.text_det_limit_side_len,
             }
             if self.ocr_version is not None and "ocr_version" in params:
                 kwargs["ocr_version"] = self.ocr_version
@@ -335,6 +344,10 @@ class OCRService:
             "lang": self.lang,
             "use_angle_cls": self.use_textline_orientation,
         }
+        if "det_limit_type" in params:
+            kwargs["det_limit_type"] = self.text_det_limit_type
+        if "det_limit_side_len" in params:
+            kwargs["det_limit_side_len"] = self.text_det_limit_side_len
         if "show_log" in params:
             kwargs["show_log"] = False
         return PaddleOCR(**kwargs)
@@ -342,14 +355,15 @@ class OCRService:
     def _run_inference(self, image_bgr: Any) -> Any:
         """Execute OCR inference using the active engine API."""
         assert self._engine is not None
-        if hasattr(self._engine, "predict") and callable(self._engine.predict):
-            return self._engine.predict(image_bgr)
-        if hasattr(self._engine, "ocr") and callable(self._engine.ocr):
-            try:
-                return self._engine.ocr(image_bgr, cls=self.use_textline_orientation)
-            except TypeError:
-                return self._engine.ocr(image_bgr)
-        raise RuntimeError("Configured OCR engine exposes neither 'predict' nor 'ocr'.")
+        with self._infer_lock:
+            if hasattr(self._engine, "predict") and callable(self._engine.predict):
+                return self._engine.predict(image_bgr)
+            if hasattr(self._engine, "ocr") and callable(self._engine.ocr):
+                try:
+                    return self._engine.ocr(image_bgr, cls=self.use_textline_orientation)
+                except TypeError:
+                    return self._engine.ocr(image_bgr)
+            raise RuntimeError("Configured OCR engine exposes neither 'predict' nor 'ocr'.")
 
     def extract_from_image(
         self,
