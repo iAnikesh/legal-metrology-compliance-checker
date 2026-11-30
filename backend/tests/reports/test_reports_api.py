@@ -84,7 +84,23 @@ def report_api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         role=UserRole.INSPECTOR,
         is_active=True,
     )
-    db.add_all([owner, other_user, inspector])
+    reviewer = User(
+        id=str(uuid.uuid4()),
+        email="reviewer@example.com",
+        hashed_password=hash_password("pass1234"),
+        full_name="Reviewer User",
+        role=UserRole.REVIEWER,
+        is_active=True,
+    )
+    admin = User(
+        id=str(uuid.uuid4()),
+        email="admin@example.com",
+        hashed_password=hash_password("pass1234"),
+        full_name="Admin User",
+        role=UserRole.ADMIN,
+        is_active=True,
+    )
+    db.add_all([owner, other_user, inspector, reviewer, admin])
     db.flush()
 
     product = Product(
@@ -165,6 +181,8 @@ def report_api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "owner_token": create_access_token(owner.id, extra_claims={"role": owner.role.value}),
             "other_token": create_access_token(other_user.id, extra_claims={"role": other_user.role.value}),
             "inspector_token": create_access_token(inspector.id, extra_claims={"role": inspector.role.value}),
+            "reviewer_token": create_access_token(reviewer.id, extra_claims={"role": reviewer.role.value}),
+            "admin_token": create_access_token(admin.id, extra_claims={"role": admin.role.value}),
         }
     finally:
         db.close()
@@ -218,7 +236,16 @@ def test_report_pdf_and_docx_downloads_and_audit(report_api_env) -> None:
     )
     assert "Test Spiced Chips" in full_text
     assert "LM-MRP-001" in full_text
+    assert "MRP is missing." in full_text
     assert len(doc.inline_shapes) == 2
+
+    # Reviewer and Admin can also generate reports for the scan
+    reviewer_headers = {"Authorization": f"Bearer {report_api_env['reviewer_token']}"}
+    admin_headers = {"Authorization": f"Bearer {report_api_env['admin_token']}"}
+    rev_pdf = client.post(f"/api/v1/reports/{scan_id}/pdf", headers=reviewer_headers)
+    adm_docx = client.post(f"/api/v1/reports/{scan_id}/docx", headers=admin_headers)
+    assert rev_pdf.status_code == 200 and rev_pdf.content.startswith(b"%PDF-")
+    assert adm_docx.status_code == 200 and adm_docx.content[:2] == b"PK"
 
     # Audit events recorded
     with report_api_env["db_factory"]() as db:

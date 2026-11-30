@@ -8,9 +8,10 @@ class Base(DeclarativeBase):
 
 
 def _set_sqlite_pragma(dbapi_conn, connection_record):
-    """Enable WAL mode and foreign keys for SQLite."""
+    """Enable WAL mode, busy timeout, and foreign keys for SQLite."""
     cursor = dbapi_conn.cursor()
     cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA busy_timeout=5000")
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.close()
 
@@ -18,7 +19,7 @@ def _set_sqlite_pragma(dbapi_conn, connection_record):
 def create_db_engine():
     connect_args = {}
     if settings.DATABASE_URL.startswith("sqlite"):
-        connect_args = {"check_same_thread": False}
+        connect_args = {"check_same_thread": False, "timeout": 15}
 
     engine = create_engine(
         settings.DATABASE_URL,

@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from app.vision import QUALITY_ACCEPTABLE, QUALITY_POOR, QUALITY_REJECTED, VisionService
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from backend.app.vision import (  # noqa: E402
+    QUALITY_ACCEPTABLE,
+    QUALITY_POOR,
+    QUALITY_REJECTED,
+    VisionService,
+)
 
 
 def _generate_label(path: Path, lines: list[str], fmt: str = "PNG") -> Path:
@@ -117,3 +128,68 @@ def test_process_images_keeps_matching_image_ids(tmp_path: Path) -> None:
     assert quality_img["image_id"] == ocr_img["image_id"]
     assert quality_img["quality_status"] == QUALITY_ACCEPTABLE
     assert "MRP" in ocr_img["raw_text"]
+
+
+def test_quality_gating_for_acceptable_poor_and_rejected_images(tmp_path: Path) -> None:
+    acceptable = _generate_label(tmp_path / "acceptable.png", ["MRP Rs. 40", "Net Weight 100 g"], fmt="PNG")
+    sharp_bgr = cv2.imread(str(acceptable))
+    blurry = tmp_path / "blurry.png"
+    cv2.imwrite(str(blurry), cv2.GaussianBlur(sharp_bgr, (25, 25), 9.0))
+    corrupt = tmp_path / "rejected.jpg"
+    corrupt.write_bytes(b"corrupted-not-an-image")
+
+    service = VisionService()
+    assert service.initialize() is True
+
+    # 1. POOR image skipped without explicit override
+    with patch.object(service.ocr_service, "extract_text", wraps=service.ocr_service.extract_text) as spy_ocr:
+        poor_res = service.process_images([{"image_id": "poor-1", "image_path": blurry}], allow_poor=False)
+        assert spy_ocr.call_count == 0
+        assert poor_res["quality"]["images"][0]["quality_status"] == QUALITY_POOR
+        assert poor_res["quality"]["images"][0]["warning_message"]
+        assert poor_res["ocr"]["status"] == "FAILED"
+        assert poor_res["ocr"]["images"][0]["image_id"] == "poor-1"
+        assert poor_res["ocr"]["images"][0]["status"] == "SKIPPED"
+
+    # 2. POOR image runs OCR when explicit override is enabled
+    with patch.object(service.ocr_service, "extract_text", wraps=service.ocr_service.extract_text) as spy_ocr:
+        override_res = service.process_images([{"image_id": "poor-1", "image_path": blurry}], allow_poor=True)
+        assert spy_ocr.call_count == 1
+        assert override_res["quality"]["images"][0]["quality_status"] == QUALITY_POOR
+        assert override_res["quality"]["images"][0]["warning_message"]
+        assert override_res["ocr"]["images"][0]["image_id"] == "poor-1"
+        assert override_res["ocr"]["images"][0]["status"] == "SUCCESS"
+
+    # 3. REJECTED image never runs OCR, even with override enabled
+    with patch.object(service.ocr_service, "extract_text", wraps=service.ocr_service.extract_text) as spy_ocr:
+        all_rejected = service.process_images([{"image_id": "rej-1", "image_path": corrupt}], allow_poor=True)
+        assert spy_ocr.call_count == 0
+        assert all_rejected["quality"]["overall_status"] == QUALITY_REJECTED
+        assert all_rejected["ocr"]["status"] == "FAILED"
+        assert all_rejected["ocr"]["images"][0]["status"] == "FAILED"
+        assert VisionService.filter_valid_ocr_results(all_rejected["ocr"])["images"] == []
+
+    # 4. Mixed batch: acceptable runs OCR; poor/rejected skipped/failed; IDs preserved
+    batch_inputs = [
+        {"image_id": "id-ok", "image_path": acceptable},
+        {"image_id": "id-poor", "image_path": blurry},
+        {"image_id": "id-rej", "image_path": corrupt},
+    ]
+    with patch.object(service.ocr_service, "extract_text", wraps=service.ocr_service.extract_text) as spy_ocr:
+        mixed = service.process_images(batch_inputs, allow_poor=False)
+        assert spy_ocr.call_count == 1
+        passed_to_ocr = spy_ocr.call_args[0][0]
+        assert [item["image_id"] for item in passed_to_ocr] == ["id-ok"]
+
+    assert [q["image_id"] for q in mixed["quality"]["images"]] == ["id-ok", "id-poor", "id-rej"]
+    assert [q["quality_status"] for q in mixed["quality"]["images"]] == [
+        QUALITY_ACCEPTABLE,
+        QUALITY_POOR,
+        QUALITY_REJECTED,
+    ]
+    assert [o["image_id"] for o in mixed["ocr"]["images"]] == ["id-ok", "id-poor", "id-rej"]
+    assert [o["status"] for o in mixed["ocr"]["images"]] == ["SUCCESS", "SKIPPED", "FAILED"]
+    assert mixed["ocr"]["status"] == "PARTIAL"
+
+    valid_only = VisionService.filter_valid_ocr_results(mixed["ocr"])
+    assert [o["image_id"] for o in valid_only["images"]] == ["id-ok"]

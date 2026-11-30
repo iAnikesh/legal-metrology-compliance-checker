@@ -16,28 +16,57 @@ export interface AuthResponse {
 export type ComplianceStatus = 'PASS' | 'FAIL' | 'NEEDS_REVIEW' | 'PENDING';
 
 export type ScanProcessingStatus =
+  | 'RECEIVED'
+  | 'PROCESSING'
+  | 'QUALITY_CHECK'
+  | 'OCR'
+  | 'EXTRACTION'
+  | 'RULE_CHECK'
   | 'UPLOADING'
   | 'CHECKING_QUALITY'
   | 'OCR_PROCESSING'
   | 'EXTRACTING'
   | 'CHECKING_COMPLIANCE'
   | 'SCREENING_INGREDIENTS'
-  | 'GENERATING_RESULTS'
-  | 'PROCESSING'
   | 'COMPLETED'
-  | 'FAILED';
+  | 'FAILED'
+  | 'FAILED_QUALITY'
+  | 'FAILED_OCR'
+  | 'FAILED_EXTRACTION';
 
 export type PanelType = 'front' | 'back' | 'side';
+
+export interface ScanUploadConfig {
+  max_upload_size_mb: number;
+  max_upload_files: number;
+  allowed_extensions: string[];
+}
+
+export interface ScanStatusResponse {
+  scan_id: string;
+  status: ScanProcessingStatus;
+  current_stage?: string;
+  compliance_status?: ComplianceStatus;
+  violation_count?: number;
+  quality?: ScanQualityResponse | null;
+  error_message?: string | null;
+  processing_time_ms?: number | null;
+}
 
 export interface ImageQualityItem {
   image_id: string;
   image_url?: string;
   file_name?: string;
   panel_type?: PanelType;
+  is_valid?: boolean;
   blur_score: number;
-  glare_score: number;
-  tilt_angle: number;
   quality_status: 'ACCEPTABLE' | 'POOR' | 'REJECTED' | string;
+  warning_message?: string | null;
+  width?: number | null;
+  height?: number | null;
+  format?: string | null;
+  glare_score?: number;
+  tilt_angle?: number;
 }
 
 export interface ScanQualityResponse {
@@ -118,7 +147,8 @@ export interface ScanDetail {
   category?: string;
   status: ScanProcessingStatus;
   current_stage?: string;
-  error_message?: string;
+  error_message?: string | null;
+  processing_time_ms?: number | null;
   created_at?: string;
   images?: ScanImageInfo[];
   quality?: ScanQualityResponse;

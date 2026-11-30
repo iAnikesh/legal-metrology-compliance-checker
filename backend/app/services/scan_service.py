@@ -7,6 +7,7 @@ Lifecycle:
 Failure states are recorded without deleting the product or scan.
 Orchestrates VisionService, ExtractionService, Rule Engine, and Ingredient Screening.
 """
+import io
 import logging
 import time
 import uuid
@@ -15,11 +16,13 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy.orm import Session
+from PIL import Image, UnidentifiedImageError
+from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.core.config import settings
 from backend.app.extraction.service import ExtractionService
 from backend.app.ingredients.service import run_ingredient_screening
+from backend.app.models.product import ProductStatusEnum
 from backend.app.models.review import (
     ApprovalStatus,
     DatasetSample,
@@ -39,7 +42,7 @@ from backend.app.rules.engine import overall_status as derive_overall_compliance
 from backend.app.rules.engine import run_compliance_check
 from backend.app.services.audit_service import AuditService
 from backend.app.services.repository_service import ProductRepository, compute_image_hash
-from backend.app.vision import get_vision_service
+from backend.app.vision import QUALITY_ACCEPTABLE, QUALITY_POOR, QUALITY_REJECTED, VisionService, get_vision_service
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +80,29 @@ _FIELD_LABELS = {
 }
 
 
+_STAGE_BY_STATUS = {
+    ScanStatus.RECEIVED: "UPLOADING",
+    ScanStatus.PROCESSING: "CHECKING_QUALITY",
+    ScanStatus.QUALITY_CHECK: "CHECKING_QUALITY",
+    ScanStatus.OCR: "OCR_PROCESSING",
+    ScanStatus.EXTRACTION: "EXTRACTING",
+    ScanStatus.RULE_CHECK: "CHECKING_COMPLIANCE",
+    ScanStatus.COMPLETED: "COMPLETED",
+    ScanStatus.FAILED: "FAILED",
+    ScanStatus.FAILED_QUALITY: "FAILED_QUALITY",
+    ScanStatus.FAILED_OCR: "FAILED_OCR",
+    ScanStatus.FAILED_EXTRACTION: "FAILED_EXTRACTION",
+}
+
+_PIL_FORMAT_TO_EXTS = {
+    "JPEG": {"jpg", "jpeg"},
+    "PNG": {"png"},
+    "WEBP": {"webp"},
+}
+
+_CHUNK_SIZE_BYTES = 64 * 1024
+
+
 def db_compliance_to_api(status_val: Optional[ComplianceStatus | str]) -> str:
     """Convert internal ComplianceStatus enum to PASS/FAIL/NEEDS_REVIEW/PENDING."""
     if isinstance(status_val, ComplianceStatus):
@@ -89,6 +115,16 @@ def db_compliance_to_api(status_val: Optional[ComplianceStatus | str]) -> str:
     return "PENDING"
 
 
+def resolve_scan_stage(scan: Scan) -> str:
+    """Map database ScanStatus and stored stage metadata to a consistent UI stage key."""
+    ext_stage = (scan.extracted_data or {}).get("current_stage")
+    if isinstance(ext_stage, str) and ext_stage:
+        return ext_stage
+    if isinstance(scan.status, ScanStatus):
+        return _STAGE_BY_STATUS.get(scan.status, scan.status.value)
+    return str(scan.status)
+
+
 # ---------------------------------------------------------------------------
 # File helpers
 # ---------------------------------------------------------------------------
@@ -99,9 +135,64 @@ def _validate_extension(filename: str) -> str:
     if ext not in settings.allowed_extensions_list:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"File type '.{ext}' is not allowed. Allowed: {settings.allowed_extensions_list}",
+            detail=f"File type '.{ext or 'none'}' is not allowed. Allowed: {settings.allowed_extensions_list}",
         )
     return ext
+
+
+def _validate_image_content(content: bytes, filename: str) -> None:
+    """Verify bytes represent a readable, supported, non-corrupted image."""
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Uploaded file '{filename}' is empty (0 bytes).",
+        )
+
+    allowed_exts = set(settings.allowed_extensions_list)
+    try:
+        with Image.open(io.BytesIO(content)) as img:
+            pil_format = (img.format or "").upper()
+            img.verify()
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"File '{filename}' is not a valid or readable image: {exc}",
+        ) from exc
+
+    matched_exts = _PIL_FORMAT_TO_EXTS.get(pil_format)
+    if not matched_exts or not matched_exts.intersection(allowed_exts):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"Unsupported image content format '{pil_format or 'UNKNOWN'}' in '{filename}'. "
+                f"Supported formats: {settings.allowed_extensions_list}."
+            ),
+        )
+
+    try:
+        with Image.open(io.BytesIO(content)) as img:
+            img.load()
+            width, height = img.size
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Image '{filename}' has corrupted pixel data: {exc}",
+        ) from exc
+
+    if width <= 0 or height <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Image '{filename}' has invalid dimensions ({width}x{height}).",
+        )
+
+
+def _cleanup_paths(paths: Sequence[Path]) -> None:
+    """Delete staged files safely when a batch upload or DB transaction aborts."""
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to remove staged file %s during cleanup: %s", path, exc)
 
 
 def _safe_filename(original: str, file_id: str) -> str:
@@ -117,35 +208,53 @@ def _get_upload_subdir(label: str) -> Path:
     return path
 
 
+async def _read_bounded_upload(file: UploadFile, max_bytes: int) -> bytes:
+    """Read UploadFile in chunks without unbounded memory growth beyond max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(_CHUNK_SIZE_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def save_upload_file(
     file: UploadFile,
     file_id: str,
-) -> tuple[str, str, int, str]:
-    """Validate, read, and save an uploaded image.
+) -> tuple[str, str, int, str, Path]:
+    """Validate extension, size, and image structure before writing to disk.
 
-    Returns (relative_path, safe_filename, file_size, image_hash).
+    Returns (relative_path, safe_filename, file_size, image_hash, dest_path).
     """
-    _validate_extension(file.filename or "unknown.jpg")
+    display_name = file.filename or "unknown.jpg"
+    _validate_extension(display_name)
 
-    content = await file.read()
+    content = await _read_bounded_upload(file, settings.max_upload_size_bytes)
+    _validate_image_content(content, display_name)
+
     file_size = len(content)
-
-    if file_size > settings.max_upload_size_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB",
-        )
-
     image_hash = compute_image_hash(content)
-    safe_name = _safe_filename(file.filename or "image.jpg", file_id)
+    safe_name = _safe_filename(display_name, file_id)
     dest_dir = _get_upload_subdir("originals")
     dest_path = dest_dir / safe_name
 
-    with open(dest_path, "wb") as f:
-        f.write(content)
+    try:
+        with open(dest_path, "wb") as f:
+            f.write(content)
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise
 
-    relative_path = str(Path("originals") / safe_name)
-    return relative_path, safe_name, file_size, image_hash
+    relative_path = (Path("originals") / safe_name).as_posix()
+    return relative_path, safe_name, file_size, image_hash, dest_path
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +293,150 @@ class ScanService:
             ip_address=ip_address,
         )
 
+    async def create_scan_from_upload(
+        self,
+        files: Sequence[UploadFile],
+        user_id: str,
+        category: str = "food",
+        product_name: Optional[str] = None,
+        panel_types: Optional[Sequence[str]] = None,
+        barcode: Optional[str] = None,
+        brand: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        allow_poor_quality: bool = False,
+    ) -> tuple[Scan, list[dict[str, Any]], bool]:
+        """Validate/store uploads and persist initial Scan + quarantined Product records safely."""
+        if not files:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="At least one product image must be provided",
+            )
+        if len(files) > settings.MAX_UPLOAD_FILES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Maximum {settings.MAX_UPLOAD_FILES} images allowed per scan upload.",
+            )
+
+        scan_id = str(uuid.uuid4())
+        saved_images: list[dict[str, Any]] = []
+        written_paths: list[Path] = []
+
+        try:
+            for idx, upload in enumerate(files):
+                image_id = str(uuid.uuid4())
+                panel = (
+                    panel_types[idx]
+                    if panel_types and idx < len(panel_types)
+                    else ("front" if idx == 0 else "back")
+                )
+                rel_path, safe_name, file_size, image_hash, dest_path = await save_upload_file(upload, image_id)
+                written_paths.append(dest_path)
+
+                saved_images.append(
+                    {
+                        "image_id": image_id,
+                        "url": f"/api/v1/scans/{scan_id}/images/{image_id}",
+                        "file_name": upload.filename or safe_name,
+                        "safe_name": safe_name,
+                        "panel_type": panel,
+                        "relative_path": rel_path,
+                        "image_path": str(dest_path.resolve()),
+                        "file_size": file_size,
+                        "image_hash": image_hash,
+                    }
+                )
+
+            primary = saved_images[0]
+            all_hashes = [img["image_hash"] for img in saved_images]
+            product, created = self.product_repo.find_or_create(
+                name=product_name,
+                brand=brand,
+                barcode=barcode,
+                image_hash=primary["image_hash"],
+                created_by=user_id,
+                extra_image_hashes=all_hashes,
+            )
+            if not product.category:
+                product.category = category
+                self.db.flush()
+
+            initial_data = {
+                "category": category,
+                "product_name": product.name,
+                "current_stage": "CHECKING_QUALITY",
+                "allow_poor_quality": bool(allow_poor_quality),
+                "images": self._public_images_list(saved_images),
+                "novelty": {"status": "NEW" if created else "KNOWN", "confidence": None},
+                "dataset_status": "QUARANTINE",
+            }
+
+            scan = Scan(
+                id=scan_id,
+                product_id=product.id,
+                user_id=user_id,
+                status=ScanStatus.PROCESSING,
+                original_image_path=primary["relative_path"],
+                file_name=primary["safe_name"],
+                file_size=primary["file_size"],
+                image_hash=primary["image_hash"],
+                extracted_data=initial_data,
+                compliance_status=ComplianceStatus.PENDING,
+                violation_count=0,
+            )
+            self.db.add(scan)
+            self.db.flush()
+
+            sample = DatasetSample(
+                id=str(uuid.uuid4()),
+                scan_id=scan.id,
+                product_id=product.id,
+                quarantine_status=QuarantineStatus.QUARANTINED,
+                approval_status=ApprovalStatus.PENDING,
+                provenance={
+                    "source": "scan_upload",
+                    "user_id": user_id,
+                    "product_created": created,
+                    "category": category,
+                },
+            )
+            self.db.add(sample)
+
+            review = ReviewRequest(
+                id=str(uuid.uuid4()),
+                scan_id=scan.id,
+                requested_by=user_id,
+                priority=ReviewPriority.MEDIUM,
+            )
+            self.db.add(review)
+            self.db.commit()
+
+            self.audit.log(
+                action="scan.created",
+                user_id=user_id,
+                resource_type="scan",
+                resource_id=scan.id,
+                details={
+                    "product_id": product.id,
+                    "product_created": created,
+                    "image_count": len(saved_images),
+                },
+                ip_address=ip_address,
+            )
+            self.db.commit()
+            return scan, saved_images, created
+        except HTTPException:
+            self.db.rollback()
+            _cleanup_paths(written_paths)
+            raise
+        except Exception as exc:
+            logger.exception("Scan upload initialization failed: %s", exc)
+            self.db.rollback()
+            _cleanup_paths(written_paths)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to initialize scan upload: {exc}",
+            ) from exc
+
     async def process_scan_upload(
         self,
         files: Sequence[UploadFile],
@@ -194,208 +447,263 @@ class ScanService:
         barcode: Optional[str] = None,
         brand: Optional[str] = None,
         ip_address: Optional[str] = None,
+        allow_poor_quality: bool = False,
     ) -> Scan:
-        """Store uploaded images, create repository records, and run Vision -> Extraction -> Rules -> Ingredients."""
-        if not files:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="At least one product image must be provided",
-            )
-
-        started_at = time.monotonic()
-        scan_id = str(uuid.uuid4())
-        saved_images: list[dict[str, Any]] = []
-
-        for idx, upload in enumerate(files):
-            image_id = str(uuid.uuid4())
-            panel = (
-                panel_types[idx]
-                if panel_types and idx < len(panel_types)
-                else ("front" if idx == 0 else "back")
-            )
-            try:
-                rel_path, safe_name, file_size, image_hash = await save_upload_file(upload, image_id)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"File storage error: {exc}",
-                )
-
-            abs_path = str((Path(settings.UPLOAD_DIR) / rel_path).resolve())
-            saved_images.append(
-                {
-                    "image_id": image_id,
-                    "file_name": upload.filename or safe_name,
-                    "safe_name": safe_name,
-                    "panel_type": panel,
-                    "relative_path": rel_path,
-                    "image_path": abs_path,
-                    "file_size": file_size,
-                    "image_hash": image_hash,
-                }
-            )
-
-        primary = saved_images[0]
-        product, created = self.product_repo.find_or_create(
-            name=product_name,
-            brand=brand,
+        """Store uploaded images, create repository records, and run the pipeline synchronously."""
+        scan, saved_images, created = await self.create_scan_from_upload(
+            files=files,
+            user_id=user_id,
+            category=category,
+            product_name=product_name,
+            panel_types=panel_types,
             barcode=barcode,
-            image_hash=primary["image_hash"],
-            created_by=user_id,
-        )
-        if not product.category:
-            product.category = category
-            self.db.flush()
-
-        scan = Scan(
-            id=scan_id,
-            product_id=product.id,
-            user_id=user_id,
-            status=ScanStatus.RECEIVED,
-            original_image_path=primary["relative_path"],
-            file_name=primary["safe_name"],
-            file_size=primary["file_size"],
-            image_hash=primary["image_hash"],
-            compliance_status=ComplianceStatus.PENDING,
-            violation_count=0,
-        )
-        self.db.add(scan)
-        self.db.flush()
-
-        sample = DatasetSample(
-            id=str(uuid.uuid4()),
-            scan_id=scan.id,
-            product_id=product.id,
-            quarantine_status=QuarantineStatus.ACTIVE,
-            approval_status=ApprovalStatus.PENDING,
-            provenance={
-                "source": "scan_upload",
-                "user_id": user_id,
-                "product_created": created,
-                "category": category,
-            },
-        )
-        self.db.add(sample)
-
-        review = ReviewRequest(
-            id=str(uuid.uuid4()),
-            scan_id=scan.id,
-            requested_by=user_id,
-            priority=ReviewPriority.MEDIUM,
-        )
-        self.db.add(review)
-        self.db.commit()
-
-        self.audit.log(
-            action="scan.created",
-            user_id=user_id,
-            resource_type="scan",
-            resource_id=scan.id,
-            details={"product_id": product.id, "product_created": created, "image_count": len(saved_images)},
+            brand=brand,
             ip_address=ip_address,
+            allow_poor_quality=allow_poor_quality,
         )
+        return self.execute_scan_pipeline(
+            scan_id=scan.id,
+            saved_images=saved_images,
+            allow_poor_quality=allow_poor_quality,
+            product_created=created,
+        )
+
+    @staticmethod
+    def _public_images_list(saved_images: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "image_id": img["image_id"],
+                "url": img["url"],
+                "panel_type": img.get("panel_type", "front"),
+                "file_name": img.get("file_name"),
+                "relative_path": img["relative_path"],
+                "width": img.get("width"),
+                "height": img.get("height"),
+            }
+            for img in saved_images
+        ]
+
+    def _commit_stage(
+        self,
+        scan: Scan,
+        new_status: ScanStatus,
+        stage_name: str,
+        extracted_updates: Optional[dict[str, Any]] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        data = dict(scan.extracted_data or {})
+        if extracted_updates:
+            data.update(extracted_updates)
+        data["current_stage"] = stage_name
+        scan.extracted_data = data
+        scan.status = new_status
+        if error_message is not None:
+            scan.error_message = error_message
+        scan.updated_at = datetime.now(timezone.utc)
         self.db.commit()
 
-        # Execute Vision -> Extraction -> Rules -> Ingredients pipeline without deleting scan on error
-        try:
-            self.advance_to_processing(scan)
+    def execute_scan_pipeline(
+        self,
+        scan_id: str,
+        saved_images: Sequence[dict[str, Any]],
+        allow_poor_quality: bool = False,
+        product_created: Optional[bool] = None,
+    ) -> Scan:
+        """Run Vision -> Quality Gating -> OCR -> Extraction -> Rules -> Ingredients safely."""
+        started_at = time.monotonic()
+        scan = self.get_scan(scan_id)
+        if not scan:
+            raise LookupError(f"Scan '{scan_id}' not found")
 
+        image_list = [dict(img) for img in saved_images]
+        ext_data = dict(scan.extracted_data or {})
+        category = ext_data.get("category") or (scan.product.category if scan.product else None) or "food"
+        is_created = (
+            product_created
+            if product_created is not None
+            else (ext_data.get("novelty", {}).get("status") == "NEW")
+        )
+
+        try:
+            # 1. Image Quality Assessment
+            self._commit_stage(scan, ScanStatus.QUALITY_CHECK, "CHECKING_QUALITY")
             vision_service = get_vision_service()
             vision_input = [
                 {"image_id": img["image_id"], "image_path": img["image_path"]}
-                for img in saved_images
+                for img in image_list
             ]
-            vision_output = vision_service.process_images(vision_input)
-            quality_payload = vision_output["quality"]
-            ocr_payload = vision_output["ocr"]
+            quality_payload = vision_service.assess_batch(vision_input)
 
             quality_by_id = {q["image_id"]: q for q in quality_payload.get("images", [])}
-            for img in saved_images:
+            for img in image_list:
                 q_item = quality_by_id.get(img["image_id"], {})
                 img["width"] = q_item.get("width")
                 img["height"] = q_item.get("height")
-                img["url"] = f"/api/v1/scans/{scan.id}/images/{img['image_id']}"
+                img["url"] = img.get("url") or f"/api/v1/scans/{scan.id}/images/{img['image_id']}"
+
+            eligible_count = sum(
+                1
+                for q in quality_payload.get("images", [])
+                if q.get("quality_status") == QUALITY_ACCEPTABLE
+                or (allow_poor_quality and q.get("quality_status") == QUALITY_POOR)
+            )
+
+            if eligible_count == 0:
+                ocr_payload = vision_service.run_ocr_for_quality(
+                    vision_input,
+                    quality_payload,
+                    allow_poor=allow_poor_quality,
+                )
+                poor_warnings = [
+                    q.get("warning_message")
+                    for q in quality_payload.get("images", [])
+                    if q.get("quality_status") == QUALITY_POOR and q.get("warning_message")
+                ]
+                rejected_reasons = [
+                    q.get("warning_message")
+                    for q in quality_payload.get("images", [])
+                    if q.get("quality_status") == QUALITY_REJECTED and q.get("warning_message")
+                ]
+                if rejected_reasons and not poor_warnings:
+                    err_msg = rejected_reasons[0]
+                elif poor_warnings:
+                    err_msg = (
+                        f"{poor_warnings[0]} Submit with quality override enabled to run OCR anyway."
+                    )
+                else:
+                    err_msg = "All uploaded images failed quality assessment before OCR."
+
+                scan.compliance_result = {
+                    "overall_status": "NEEDS_REVIEW",
+                    "results": [],
+                    "ingredient_results": [],
+                }
+                scan.compliance_status = ComplianceStatus.WARNING
+                scan.violation_count = 0
+                scan.processing_time_ms = int((time.monotonic() - started_at) * 1000)
+                self._commit_stage(
+                    scan,
+                    ScanStatus.FAILED_QUALITY,
+                    "FAILED_QUALITY",
+                    extracted_updates={
+                        "images": self._public_images_list(image_list),
+                        "quality": quality_payload,
+                        "ocr": ocr_payload,
+                    },
+                    error_message=err_msg,
+                )
+                return scan
+
+            # 2. OCR Processing (strictly gated on acceptable/overridden images)
+            self._commit_stage(
+                scan,
+                ScanStatus.OCR,
+                "OCR_PROCESSING",
+                extracted_updates={
+                    "images": self._public_images_list(image_list),
+                    "quality": quality_payload,
+                },
+            )
+            ocr_payload = vision_service.run_ocr_for_quality(
+                vision_input,
+                quality_payload,
+                allow_poor=allow_poor_quality,
+            )
+            valid_ocr_payload = VisionService.filter_valid_ocr_results(ocr_payload)
 
             combined_ocr = "\n\n".join(
                 img_ocr.get("raw_text", "")
-                for img_ocr in ocr_payload.get("images", [])
+                for img_ocr in valid_ocr_payload.get("images", [])
                 if img_ocr.get("raw_text")
             )
             scan.raw_ocr_text = combined_ocr
-            scan.extracted_data = {
-                "category": category,
-                "product_name": product.name,
-                "images": [
-                    {
-                        "image_id": img["image_id"],
-                        "url": img["url"],
-                        "panel_type": img["panel_type"],
-                        "file_name": img["file_name"],
-                        "relative_path": img["relative_path"],
-                        "width": img.get("width"),
-                        "height": img.get("height"),
-                    }
-                    for img in saved_images
-                ],
-                "quality": quality_payload,
-                "ocr": ocr_payload,
-                "novelty": {"status": "NEW" if created else "KNOWN", "confidence": None},
-                "dataset_status": "QUARANTINE",
-            }
-            self._update_status(scan, ScanStatus.OCR)
 
-            # Extraction
-            extraction_service = ExtractionService()
-            extraction_res = extraction_service.extract_from_ocr(ocr_payload)
-            extracted_fields_map = self._build_extracted_fields_map(extraction_res)
+            if not valid_ocr_payload.get("images"):
+                err_msg = ocr_payload.get("error") or "OCR processing failed on all eligible images."
+                scan.compliance_result = {
+                    "overall_status": "FAIL",
+                    "results": [],
+                    "ingredient_results": [],
+                }
+                scan.compliance_status = ComplianceStatus.ERROR
+                scan.violation_count = 0
+                scan.processing_time_ms = int((time.monotonic() - started_at) * 1000)
+                self._commit_stage(
+                    scan,
+                    ScanStatus.FAILED_OCR,
+                    "FAILED_OCR",
+                    extracted_updates={"ocr": ocr_payload},
+                    error_message=err_msg,
+                )
+                return scan
 
-            # Update product name from generic_name if initially unnamed
-            if not product_name and product.name == "Unknown Product":
+            # 3. Declaration Extraction (strictly from valid OCR results)
+            self._commit_stage(
+                scan,
+                ScanStatus.EXTRACTION,
+                "EXTRACTING",
+                extracted_updates={"ocr": ocr_payload},
+            )
+            try:
+                extraction_service = ExtractionService()
+                extraction_res = extraction_service.extract_from_ocr(valid_ocr_payload)
+                extracted_fields_map = self._build_extracted_fields_map(extraction_res)
+            except Exception as exc:
+                logger.exception("Extraction stage failed for scan %s: %s", scan.id, exc)
+                scan.compliance_result = {
+                    "overall_status": "FAIL",
+                    "results": [],
+                    "ingredient_results": [],
+                }
+                scan.compliance_status = ComplianceStatus.ERROR
+                scan.violation_count = 0
+                scan.processing_time_ms = int((time.monotonic() - started_at) * 1000)
+                self._commit_stage(
+                    scan,
+                    ScanStatus.FAILED_EXTRACTION,
+                    "FAILED_EXTRACTION",
+                    error_message=f"Declaration extraction failed: {exc}",
+                )
+                return scan
+
+            # Fill unknown product name only for unverified NEW products without modifying verified items
+            product = scan.product
+            if product and product.status == ProductStatusEnum.NEW and product.name == "Unknown Product":
                 generic = extracted_fields_map.get("generic_name", {}).get("effective_value")
                 if generic:
-                    product.name = generic
+                    product.name = generic.strip()
                     self.db.flush()
 
-            self._update_status(scan, ScanStatus.EXTRACTION)
+            # 4. Compliance Rule Evaluation
+            self._commit_stage(
+                scan,
+                ScanStatus.RULE_CHECK,
+                "CHECKING_COMPLIANCE",
+                extracted_updates={
+                    "product_name": product.name if product else ext_data.get("product_name"),
+                    "extracted_fields": extracted_fields_map,
+                    "extraction_source": extraction_res.extraction_source,
+                },
+            )
 
-            # Rules & Ingredients
             rule_fields = extraction_res.to_rule_engine_dict()
             ingredient_names = extraction_res.get_ingredient_names()
-            overall_verdict, enriched_rules, screened_ingredients = self._evaluate_compliance_and_ingredients(
+            overall_verdict, enriched_rules = self._evaluate_rules(
                 scan=scan,
                 rule_fields=rule_fields,
                 extracted_fields_map=extracted_fields_map,
-                ingredient_names=ingredient_names,
                 category=category,
             )
 
-            scan.extracted_data = {
-                "category": category,
-                "product_name": product.name,
-                "images": [
-                    {
-                        "image_id": img["image_id"],
-                        "url": img["url"],
-                        "panel_type": img["panel_type"],
-                        "file_name": img["file_name"],
-                        "relative_path": img["relative_path"],
-                        "width": img.get("width"),
-                        "height": img.get("height"),
-                    }
-                    for img in saved_images
-                ],
-                "quality": quality_payload,
-                "ocr": ocr_payload,
-                "extracted_fields": extracted_fields_map,
-                "extraction_source": extraction_res.extraction_source,
-                "novelty": {
-                    "status": "NEW" if created else "KNOWN",
-                    "confidence": None,
-                },
-                "dataset_status": "QUARANTINE",
-            }
+            # Never emit a false PASS when extraction had no OCR text/source
+            if (not combined_ocr.strip() or extraction_res.extraction_source == "none") and overall_verdict == "PASS":
+                overall_verdict = "NEEDS_REVIEW"
+
+            # 5. Ingredient Screening
+            self._commit_stage(scan, ScanStatus.RULE_CHECK, "SCREENING_INGREDIENTS")
+            screened_ingredients = self._screen_ingredients(scan=scan, ingredient_names=ingredient_names)
+
+            # 6. Finalize COMPLETED Scan
             scan.compliance_result = {
                 "overall_status": overall_verdict,
                 "results": enriched_rules,
@@ -404,27 +712,44 @@ class ScanService:
             scan.compliance_status = _COMPLIANCE_TO_DB.get(overall_verdict, ComplianceStatus.WARNING)
             scan.violation_count = sum(1 for r in enriched_rules if r["status"] == "FAIL")
             scan.processing_time_ms = int((time.monotonic() - started_at) * 1000)
-            self._update_status(scan, ScanStatus.COMPLETED)
-            self.db.commit()
+            self._commit_stage(
+                scan,
+                ScanStatus.COMPLETED,
+                "COMPLETED",
+                extracted_updates={
+                    "category": category,
+                    "product_name": product.name if product else ext_data.get("product_name"),
+                    "images": self._public_images_list(image_list),
+                    "quality": quality_payload,
+                    "ocr": ocr_payload,
+                    "extracted_fields": extracted_fields_map,
+                    "extraction_source": extraction_res.extraction_source,
+                    "novelty": {"status": "NEW" if is_created else "KNOWN", "confidence": None},
+                    "dataset_status": "QUARANTINE",
+                },
+            )
             self.db.refresh(scan)
         except Exception as exc:
-            logger.exception("Scan %s pipeline failed: %s", scan.id, exc)
-            scan.extracted_data = scan.extracted_data or {
-                "category": category,
-                "product_name": product.name,
-                "images": [
-                    {
-                        "image_id": img["image_id"],
-                        "url": f"/api/v1/scans/{scan.id}/images/{img['image_id']}",
-                        "panel_type": img["panel_type"],
-                        "file_name": img["file_name"],
-                        "relative_path": img["relative_path"],
-                    }
-                    for img in saved_images
-                ],
-                "novelty": {"status": "NEW" if created else "KNOWN", "confidence": None},
-                "dataset_status": "QUARANTINE",
+            logger.exception("Scan %s pipeline failed: %s", scan_id, exc)
+            self.db.rollback()
+            scan = self.get_scan(scan_id)
+            if scan is None:
+                raise
+            safe_data = dict(scan.extracted_data or {})
+            if not safe_data.get("images"):
+                safe_data["images"] = self._public_images_list(image_list)
+            safe_data.setdefault("category", category)
+            safe_data.setdefault("novelty", {"status": "NEW" if is_created else "KNOWN", "confidence": None})
+            safe_data.setdefault("dataset_status", "QUARANTINE")
+            safe_data["current_stage"] = "FAILED"
+            scan.extracted_data = safe_data
+            scan.compliance_result = scan.compliance_result or {
+                "overall_status": "FAIL",
+                "results": [],
+                "ingredient_results": [],
             }
+            if scan.compliance_status in (None, ComplianceStatus.PENDING, ComplianceStatus.COMPLIANT):
+                scan.compliance_status = ComplianceStatus.ERROR
             scan.processing_time_ms = int((time.monotonic() - started_at) * 1000)
             self.fail_scan(scan, str(exc))
 
@@ -518,21 +843,18 @@ class ScanService:
                 }
         return fields_map
 
-    def _evaluate_compliance_and_ingredients(
+    def _evaluate_rules(
         self,
         scan: Scan,
         rule_fields: dict[str, Any],
         extracted_fields_map: dict[str, dict[str, Any]],
-        ingredient_names: list[str],
         category: str,
-    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-        """Run deterministic rule engine and ingredient screening and persist Violation/Ingredient rows."""
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Run deterministic rule engine checks and persist Violation rows."""
         raw_results = run_compliance_check(rule_fields, category=category)
         overall_verdict = derive_overall_compliance(raw_results) if raw_results else "NEEDS_REVIEW"
 
-        # Refresh Violation rows for this scan
         self.db.query(Violation).filter(Violation.scan_id == scan.id).delete()
-        self.db.query(Ingredient).filter(Ingredient.scan_id == scan.id).delete()
 
         enriched_rules: list[dict[str, Any]] = []
         for res in raw_results:
@@ -575,6 +897,16 @@ class ScanService:
                         field_value=field_entry.get("effective_value"),
                     )
                 )
+
+        return overall_verdict, enriched_rules
+
+    def _screen_ingredients(
+        self,
+        scan: Scan,
+        ingredient_names: list[str],
+    ) -> list[dict[str, Any]]:
+        """Run additive regulatory screening and persist Ingredient rows."""
+        self.db.query(Ingredient).filter(Ingredient.scan_id == scan.id).delete()
 
         screened_raw = run_ingredient_screening(ingredient_names)
         screened_by_raw = {item["raw_name"].lower(): item for item in screened_raw}
@@ -621,6 +953,24 @@ class ScanService:
                     }
                 )
 
+        return ingredient_results
+
+    def _evaluate_compliance_and_ingredients(
+        self,
+        scan: Scan,
+        rule_fields: dict[str, Any],
+        extracted_fields_map: dict[str, dict[str, Any]],
+        ingredient_names: list[str],
+        category: str,
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+        """Run deterministic rule engine and ingredient screening and persist Violation/Ingredient rows."""
+        overall_verdict, enriched_rules = self._evaluate_rules(
+            scan=scan,
+            rule_fields=rule_fields,
+            extracted_fields_map=extracted_fields_map,
+            category=category,
+        )
+        ingredient_results = self._screen_ingredients(scan=scan, ingredient_names=ingredient_names)
         return overall_verdict, enriched_rules, ingredient_results
 
     def apply_manual_corrections(
@@ -705,22 +1055,32 @@ class ScanService:
         self.db.commit()
         return fields_map
 
+    @staticmethod
+    def _resolve_dataset_status(scan: Scan, ext_data: dict[str, Any]) -> str:
+        sample = scan.dataset_sample
+        if sample:
+            if (
+                sample.approval_status == ApprovalStatus.APPROVED
+                and sample.quarantine_status == QuarantineStatus.RELEASED
+            ):
+                return "VERIFIED"
+            if sample.quarantine_status in (QuarantineStatus.QUARANTINED, QuarantineStatus.ACTIVE):
+                return "QUARANTINE"
+        return ext_data.get("dataset_status", "QUARANTINE")
+
     def to_scan_detail_payload(self, scan: Scan) -> dict[str, Any]:
         """Build the API_CONTRACT / ScanDetail response payload."""
         ext_data = scan.extracted_data or {}
         comp_data = scan.compliance_result or {}
         product = scan.product
-        sample = scan.dataset_sample
-        dataset_status = "QUARANTINE"
-        if sample:
-            if sample.approval_status == ApprovalStatus.APPROVED:
-                dataset_status = "VERIFIED"
-            elif sample.quarantine_status == QuarantineStatus.QUARANTINED:
-                dataset_status = "QUARANTINE"
-            else:
-                dataset_status = ext_data.get("dataset_status", "QUARANTINE")
+        dataset_status = self._resolve_dataset_status(scan, ext_data)
 
         overall_status = comp_data.get("overall_status") or db_compliance_to_api(scan.compliance_status)
+        if scan.status in (ScanStatus.FAILED, ScanStatus.FAILED_OCR, ScanStatus.FAILED_EXTRACTION) and overall_status == "PASS":
+            overall_status = "FAIL"
+        elif scan.status == ScanStatus.FAILED_QUALITY and overall_status == "PASS":
+            overall_status = "NEEDS_REVIEW"
+
         images = [
             {
                 "image_id": img["image_id"],
@@ -739,7 +1099,9 @@ class ScanService:
             "product_name": (product.name if product else None) or ext_data.get("product_name"),
             "category": (product.category if product else None) or ext_data.get("category", "food"),
             "status": scan.status.value if isinstance(scan.status, ScanStatus) else str(scan.status),
+            "current_stage": resolve_scan_stage(scan),
             "error_message": scan.error_message,
+            "processing_time_ms": scan.processing_time_ms,
             "created_at": scan.created_at.isoformat() if scan.created_at else None,
             "images": images,
             "quality": ext_data.get("quality"),
@@ -761,8 +1123,9 @@ class ScanService:
             "product_name": (product.name if product else None) or ext_data.get("product_name") or "Unknown Product",
             "category": (product.category if product else None) or ext_data.get("category", "food"),
             "status": scan.status.value if isinstance(scan.status, ScanStatus) else str(scan.status),
+            "current_stage": resolve_scan_stage(scan),
             "overall_status": comp_data.get("overall_status") or db_compliance_to_api(scan.compliance_status),
-            "dataset_status": ext_data.get("dataset_status", "QUARANTINE"),
+            "dataset_status": self._resolve_dataset_status(scan, ext_data),
             "created_at": scan.created_at.isoformat() if scan.created_at else "",
         }
 
@@ -855,3 +1218,30 @@ class ScanService:
         """Record a scan failure without deleting the scan or product."""
         self._update_status(scan, ScanStatus.FAILED, error)
         self.db.commit()
+
+
+def run_scan_pipeline_task(
+    scan_id: str,
+    saved_images: Sequence[dict[str, Any]],
+    allow_poor_quality: bool = False,
+    product_created: Optional[bool] = None,
+    db_bind: Any = None,
+) -> None:
+    """Execute scan pipeline in a dedicated database session (for FastAPI BackgroundTasks)."""
+    from backend.app.database.session import SessionLocal
+
+    if db_bind is not None:
+        session_factory = sessionmaker(autocommit=False, autoflush=False, bind=db_bind)
+    else:
+        session_factory = SessionLocal
+
+    db = session_factory()
+    try:
+        ScanService(db).execute_scan_pipeline(
+            scan_id=scan_id,
+            saved_images=saved_images,
+            allow_poor_quality=allow_poor_quality,
+            product_created=product_created,
+        )
+    finally:
+        db.close()

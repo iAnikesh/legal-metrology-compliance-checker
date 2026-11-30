@@ -8,6 +8,8 @@ import {
   ScanDetail,
   ScanListItem,
   ScanQualityResponse,
+  ScanStatusResponse,
+  ScanUploadConfig,
 } from '../types';
 
 export interface SubmitScanPayload {
@@ -16,12 +18,14 @@ export interface SubmitScanPayload {
   product_name?: string;
   panel_type?: PanelType;
   panel_types?: PanelType[];
+  allow_poor_quality?: boolean;
 }
 
 export interface SubmitScanResponse {
   scan_id: string;
   product_id: string;
   status: string;
+  current_stage?: string;
   message: string;
 }
 
@@ -35,9 +39,14 @@ export interface ScanQueryParams {
 }
 
 export const scanService = {
+  async getUploadConfig(): Promise<ScanUploadConfig> {
+    const { data } = await api.get<ScanUploadConfig>('/scans/config');
+    return data;
+  },
+
   async submitScan(
     payload: SubmitScanPayload,
-    onUploadProgress?: (percent: number) => void
+    onUploadProgress?: (percent: number | null) => void
   ): Promise<SubmitScanResponse> {
     const formData = new FormData();
     payload.images.forEach((file) => {
@@ -53,13 +62,16 @@ export const scanService = {
     if (payload.panel_types && payload.panel_types.length > 0) {
       payload.panel_types.forEach((pt) => formData.append('panel_types', pt));
     }
+    if (payload.allow_poor_quality !== undefined) {
+      formData.append('allow_poor_quality', String(payload.allow_poor_quality));
+    }
 
     const { data } = await api.post<SubmitScanResponse>('/scans', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 120000,
       onUploadProgress: (evt) => {
-        if (onUploadProgress && evt.total) {
-          onUploadProgress(Math.round((evt.loaded * 100) / evt.total));
+        if (onUploadProgress) {
+          onUploadProgress(evt.total ? Math.round((evt.loaded * 100) / evt.total) : null);
         }
       },
     });
@@ -68,6 +80,11 @@ export const scanService = {
 
   async getScan(scanId: string): Promise<ScanDetail> {
     const { data } = await api.get<ScanDetail>(`/scans/${scanId}`);
+    return data;
+  },
+
+  async getScanStatus(scanId: string): Promise<ScanStatusResponse> {
+    const { data } = await api.get<ScanStatusResponse>(`/scans/${scanId}/status`);
     return data;
   },
 

@@ -10,11 +10,13 @@ Matching strategy (priority order):
 Never merge based on name alone without brand or barcode confirmation.
 """
 import hashlib
-from typing import Optional
+from typing import Optional, Sequence
+import uuid
+
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from backend.app.models.product import Product, ProductStatusEnum
 from backend.app.schemas.product import ProductCreate, ProductUpdate
-import uuid
 
 
 def compute_image_hash(image_bytes: bytes) -> str:
@@ -31,27 +33,31 @@ class ProductRepository:
     # ------------------------------------------------------------------
 
     def find_by_barcode(self, barcode: str) -> Optional[Product]:
-        if not barcode:
+        clean = (barcode or "").strip()
+        if not clean:
             return None
-        return self.db.query(Product).filter(Product.barcode == barcode).first()
+        return self.db.query(Product).filter(Product.barcode == clean).first()
 
     def find_by_image_hash(self, image_hash: str) -> Optional[Product]:
-        if not image_hash:
+        clean = (image_hash or "").strip()
+        if not clean:
             return None
         return (
             self.db.query(Product)
-            .filter(Product.image_hash == image_hash)
+            .filter(Product.image_hash == clean)
             .first()
         )
 
     def find_by_brand_and_name(self, brand: str, name: str) -> Optional[Product]:
-        if not brand or not name:
+        clean_brand = (brand or "").strip().lower()
+        clean_name = (name or "").strip().lower()
+        if not clean_brand or not clean_name:
             return None
         return (
             self.db.query(Product)
             .filter(
-                Product.brand == brand.strip(),
-                Product.name == name.strip(),
+                func.lower(func.trim(Product.brand)) == clean_brand,
+                func.lower(func.trim(Product.name)) == clean_name,
             )
             .first()
         )
@@ -63,36 +69,48 @@ class ProductRepository:
         barcode: Optional[str],
         image_hash: Optional[str],
         created_by: Optional[str] = None,
+        extra_image_hashes: Optional[Sequence[str]] = None,
     ) -> tuple[Product, bool]:
         """
         Locate an existing product or create a new one.
 
         Returns (product, created) where created=True if a new record was inserted.
         """
+        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+        clean_brand = brand.strip() if isinstance(brand, str) and brand.strip() else None
+        clean_barcode = barcode.strip() if isinstance(barcode, str) and barcode.strip() else None
+
         # 1. Barcode match — highest confidence
-        if barcode:
-            product = self.find_by_barcode(barcode)
+        if clean_barcode:
+            product = self.find_by_barcode(clean_barcode)
             if product:
                 return product, False
 
-        # 2. Image hash match
+        # 2. Image hash match across uploaded panels
+        hashes_to_check: list[str] = []
         if image_hash:
-            product = self.find_by_image_hash(image_hash)
+            hashes_to_check.append(image_hash)
+        for h in extra_image_hashes or ():
+            if h and h not in hashes_to_check:
+                hashes_to_check.append(h)
+
+        for candidate_hash in hashes_to_check:
+            product = self.find_by_image_hash(candidate_hash)
             if product:
                 return product, False
 
-        # 3. Brand + name exact match
-        if brand and name:
-            product = self.find_by_brand_and_name(brand, name)
+        # 3. Brand + name exact match (case-insensitive)
+        if clean_brand and clean_name:
+            product = self.find_by_brand_and_name(clean_brand, clean_name)
             if product:
                 return product, False
 
-        # 4. Create new
+        # 4. Create new (always starts as NEW / unverified)
         product = Product(
             id=str(uuid.uuid4()),
-            name=name or "Unknown Product",
-            brand=brand,
-            barcode=barcode,
+            name=clean_name or "Unknown Product",
+            brand=clean_brand,
+            barcode=clean_barcode,
             image_hash=image_hash,
             status=ProductStatusEnum.NEW,
             created_by=created_by,

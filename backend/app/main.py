@@ -103,12 +103,18 @@ def create_application() -> FastAPI:
     )
 
     # ------------------------------------------------------------------ CORS
+    cors_origins = settings.allowed_origins_list
+    if "*" in settings.ALLOWED_ORIGINS or "*" in settings.FRONTEND_URL:
+        logger.warning(
+            "Ignoring wildcard '*' CORS origin because credentials are enabled."
+        )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.allowed_origins_list,
+        allow_origins=cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
+        expose_headers=["Content-Disposition"],
     )
 
     # ----------------------------------------------------- Exception handlers

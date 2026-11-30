@@ -6,8 +6,14 @@ import threading
 from pathlib import Path
 from typing import Any, Sequence
 
-from .ocr_service import OCRService, get_ocr_service
-from .quality_service import QualityService, extract_image_spec, get_quality_service
+from .ocr_service import OCROutputSchema, OCRService, get_ocr_service
+from .quality_service import (
+    QUALITY_ACCEPTABLE,
+    QUALITY_POOR,
+    QualityService,
+    extract_image_spec,
+    get_quality_service,
+)
 
 
 class VisionService:
@@ -63,8 +69,111 @@ class VisionService:
     def process_images(
         self,
         image_paths: Sequence[str | Path | dict[str, Any]] | str | Path,
+        allow_poor: bool = False,
     ) -> dict[str, Any]:
-        """Run quality assessment and OCR while preserving consistent image IDs."""
+        """Run quality gating before OCR while preserving consistent image IDs.
+
+        Quality gating policy:
+        - ACCEPTABLE: run OCR normally.
+        - POOR: emit quality warning; run OCR only when ``allow_poor=True``.
+        - REJECTED: never run OCR.
+        """
+        normalized = self._normalize_inputs(image_paths)
+        quality = self.quality_service.assess_batch(normalized)
+        ocr = self.run_ocr_for_quality(normalized, quality, allow_poor=allow_poor)
+        return {
+            "quality": quality,
+            "ocr": ocr,
+        }
+
+    def run_ocr_for_quality(
+        self,
+        image_paths: Sequence[str | Path | dict[str, Any]] | str | Path,
+        quality_payload: dict[str, Any],
+        allow_poor: bool = False,
+    ) -> dict[str, Any]:
+        """Execute OCR selectively based on a previously computed quality assessment."""
+        normalized = self._normalize_inputs(image_paths)
+        quality_by_id = {q["image_id"]: q for q in quality_payload.get("images", [])}
+
+        eligible_items: list[dict[str, Any]] = []
+        gated_results: dict[str, dict[str, Any]] = {}
+
+        for item in normalized:
+            img_id = item["image_id"]
+            q_entry = quality_by_id.get(img_id, {})
+            q_status = q_entry.get("quality_status")
+
+            if q_status == QUALITY_ACCEPTABLE:
+                eligible_items.append(item)
+            elif q_status == QUALITY_POOR and allow_poor:
+                eligible_items.append(item)
+            elif q_status == QUALITY_POOR:
+                gated_results[img_id] = {
+                    "image_id": img_id,
+                    "raw_text": "",
+                    "lines": [],
+                    "status": "SKIPPED",
+                    "error": q_entry.get("warning_message")
+                    or "Image quality is POOR; explicit override is required before OCR.",
+                    "width": q_entry.get("width"),
+                    "height": q_entry.get("height"),
+                }
+            else:
+                gated_results[img_id] = {
+                    "image_id": img_id,
+                    "raw_text": "",
+                    "lines": [],
+                    "status": "FAILED",
+                    "error": q_entry.get("warning_message")
+                    or "Image rejected during quality assessment; OCR was not executed.",
+                    "width": q_entry.get("width"),
+                    "height": q_entry.get("height"),
+                }
+
+        ocr_by_id: dict[str, dict[str, Any]] = {}
+        if eligible_items:
+            raw_ocr = self.ocr_service.extract_text(eligible_items)
+            for ocr_img in raw_ocr.get("images", []):
+                ocr_by_id[ocr_img["image_id"]] = ocr_img
+
+        merged_images: list[dict[str, Any]] = []
+        for item in normalized:
+            img_id = item["image_id"]
+            if img_id in ocr_by_id:
+                merged_images.append(ocr_by_id[img_id])
+            elif img_id in gated_results:
+                merged_images.append(gated_results[img_id])
+
+        if not merged_images:
+            batch_status = "FAILED"
+            batch_error: str | None = "No valid images provided for OCR processing."
+        else:
+            succeeded = [img for img in merged_images if img.get("status") == "SUCCESS"]
+            non_success = [img for img in merged_images if img.get("status") != "SUCCESS"]
+            if not succeeded:
+                batch_status = "FAILED"
+                batch_error = non_success[0].get("error") or "All images failed quality or OCR checks."
+            elif non_success:
+                batch_status = "PARTIAL"
+                batch_error = (
+                    f"{len(non_success)} of {len(merged_images)} image(s) could not be OCR processed."
+                )
+            else:
+                batch_status = "SUCCESS"
+                batch_error = None
+
+        return OCROutputSchema(
+            engine="paddleocr",
+            images=merged_images,
+            status=batch_status,
+            error=batch_error,
+        ).model_dump()
+
+    @staticmethod
+    def _normalize_inputs(
+        image_paths: Sequence[str | Path | dict[str, Any]] | str | Path,
+    ) -> list[dict[str, Any]]:
         if isinstance(image_paths, (str, Path)):
             raw_items: list[str | Path | dict[str, Any]] = [image_paths]
         else:
@@ -74,12 +183,21 @@ class VisionService:
         for item in raw_items:
             image_id, path = extract_image_spec(item)
             normalized.append({"image_id": image_id, "image_path": path})
+        return normalized
 
-        quality = self.quality_service.assess_batch(normalized)
-        ocr = self.ocr_service.extract_text(normalized)
+    @staticmethod
+    def filter_valid_ocr_results(ocr_payload: dict[str, Any] | None) -> dict[str, Any]:
+        """Return an OCR payload containing only successfully processed images."""
+        if not isinstance(ocr_payload, dict):
+            return {"engine": "paddleocr", "images": [], "status": "FAILED", "error": None}
+        valid_images = [
+            img for img in ocr_payload.get("images", []) if img.get("status") == "SUCCESS"
+        ]
         return {
-            "quality": quality,
-            "ocr": ocr,
+            "engine": ocr_payload.get("engine", "paddleocr"),
+            "images": valid_images,
+            "status": ocr_payload.get("status", "FAILED"),
+            "error": ocr_payload.get("error"),
         }
 
 

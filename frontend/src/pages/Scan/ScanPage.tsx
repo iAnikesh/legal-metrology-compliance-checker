@@ -1,6 +1,7 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  AlertTriangle,
   Camera,
   CheckCircle2,
   Loader2,
@@ -11,7 +12,7 @@ import {
 } from 'lucide-react';
 import { scanService } from '../../services/scan.service';
 import { getApiErrorMessage } from '../../services/api';
-import { PanelType, ScanDetail, ScanQualityResponse } from '../../types';
+import { PanelType, ScanDetail, ScanQualityResponse, ScanUploadConfig } from '../../types';
 import { ErrorBanner } from '../../components/feedback/ErrorBanner';
 import { StatusBadge } from '../../components/common/StatusBadge';
 
@@ -31,8 +32,38 @@ const PROCESSING_STAGES = [
   { key: 'EXTRACTING', label: 'Extracting product information' },
   { key: 'CHECKING_COMPLIANCE', label: 'Checking compliance rules' },
   { key: 'SCREENING_INGREDIENTS', label: 'Screening ingredients' },
-  { key: 'GENERATING_RESULTS', label: 'Generating final results' },
-];
+  { key: 'COMPLETED', label: 'Completed' },
+] as const;
+
+const TERMINAL_STATUSES = new Set([
+  'COMPLETED',
+  'FAILED',
+  'FAILED_QUALITY',
+  'FAILED_OCR',
+  'FAILED_EXTRACTION',
+]);
+
+const STATUS_TO_STAGE_INDEX: Record<string, number> = {
+  UPLOADING: 0,
+  RECEIVED: 0,
+  PROCESSING: 1,
+  QUALITY_CHECK: 1,
+  CHECKING_QUALITY: 1,
+  OCR: 2,
+  OCR_PROCESSING: 2,
+  EXTRACTION: 3,
+  EXTRACTING: 3,
+  RULE_CHECK: 4,
+  CHECKING_COMPLIANCE: 4,
+  SCREENING_INGREDIENTS: 5,
+  COMPLETED: 6,
+};
+
+const FAILURE_STAGE_INDEX: Record<string, number> = {
+  FAILED_QUALITY: 1,
+  FAILED_OCR: 2,
+  FAILED_EXTRACTION: 3,
+};
 
 const CATEGORIES = [
   { value: 'food', label: 'Food & Beverages' },
@@ -42,55 +73,107 @@ const CATEGORIES = [
   { value: 'packaged_goods', label: 'General Packaged Goods' },
 ];
 
-const MAX_FILE_SIZE_MB = 15;
+const DEFAULT_UPLOAD_CONFIG: ScanUploadConfig = {
+  max_upload_size_mb: 10,
+  max_upload_files: 10,
+  allowed_extensions: ['jpg', 'jpeg', 'png', 'webp'],
+};
 
 export function ScanPage() {
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const previewUrlsRef = useRef<Set<string>>(new Set());
+  const pollTimerRef = useRef<number | null>(null);
+  const pollInFlightRef = useRef(false);
 
+  const [uploadConfig, setUploadConfig] = useState<ScanUploadConfig>(DEFAULT_UPLOAD_CONFIG);
   const [images, setImages] = useState<StagedImage[]>([]);
   const [category, setCategory] = useState('food');
   const [productName, setProductName] = useState('');
   const [defaultPanel, setDefaultPanel] = useState<PanelType>('front');
+  const [allowPoorQuality, setAllowPoorQuality] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [activeScanId, setActiveScanId] = useState<string | null>(null);
   const [scanDetail, setScanDetail] = useState<ScanDetail | null>(null);
   const [qualityResult, setQualityResult] = useState<ScanQualityResponse | null>(null);
 
-  // Clean up object URLs on unmount
+  // Sync upload rules from backend configuration once on mount
   useEffect(() => {
+    let mounted = true;
+    scanService
+      .getUploadConfig()
+      .then((cfg) => {
+        if (mounted && cfg?.max_upload_size_mb && cfg?.max_upload_files) {
+          setUploadConfig(cfg);
+        }
+      })
+      .catch(() => {
+        // Keep defaults synchronized with backend config fallback
+      });
     return () => {
-      images.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      mounted = false;
     };
-  }, [images]);
+  }, []);
+
+  // Clean up remaining object URLs only when component unmounts
+  useEffect(() => {
+    const urls = previewUrlsRef.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
 
   const validateAndStageFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     setError(null);
 
-    const added: StagedImage[] = Array.from(fileList).map((file) => {
+    const incoming = Array.from(fileList);
+    const remainingSlots = Math.max(0, uploadConfig.max_upload_files - images.length);
+    if (incoming.length > remainingSlots) {
+      setError(
+        `Maximum ${uploadConfig.max_upload_files} images allowed per scan. ${remainingSlots} slot(s) remaining.`
+      );
+    }
+
+    const acceptedBatch = incoming.slice(0, remainingSlots);
+    const maxBytes = uploadConfig.max_upload_size_mb * 1024 * 1024;
+    const allowedExts = new Set(uploadConfig.allowed_extensions.map((ext) => ext.toLowerCase()));
+
+    const added: StagedImage[] = acceptedBatch.map((file) => {
+      const ext = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() || '' : '';
       let validationError: string | undefined;
-      if (!file.type.startsWith('image/')) {
-        validationError = 'Invalid file type. Only image files are supported.';
-      } else if (file.size > MAX_FILE_SIZE_MB * 1024 * 1024) {
-        validationError = `File exceeds ${MAX_FILE_SIZE_MB} MB limit.`;
+
+      if (!file.type.startsWith('image/') && !allowedExts.has(ext)) {
+        validationError = `Unsupported file type. Allowed formats: ${uploadConfig.allowed_extensions.join(', ').toUpperCase()}.`;
+      } else if (ext && !allowedExts.has(ext)) {
+        validationError = `Unsupported extension '.${ext}'. Allowed formats: ${uploadConfig.allowed_extensions.join(', ').toUpperCase()}.`;
+      } else if (file.size === 0) {
+        validationError = 'File is empty (0 bytes).';
+      } else if (file.size > maxBytes) {
+        validationError = `File exceeds ${uploadConfig.max_upload_size_mb} MB server limit.`;
       }
+
+      const previewUrl = URL.createObjectURL(file);
+      previewUrlsRef.current.add(previewUrl);
 
       return {
         id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         file,
-        previewUrl: URL.createObjectURL(file),
+        previewUrl,
         panelType: defaultPanel,
         validationError,
         uploadStatus: validationError ? 'error' : 'ready',
       };
     });
 
-    setImages((prev) => [...prev, ...added]);
+    if (added.length > 0) {
+      setImages((prev) => [...prev, ...added]);
+    }
   };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -101,7 +184,10 @@ export function ScanPage() {
   const removeImage = (id: string) => {
     setImages((prev) => {
       const target = prev.find((img) => img.id === id);
-      if (target) URL.revokeObjectURL(target.previewUrl);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+        previewUrlsRef.current.delete(target.previewUrl);
+      }
       return prev.filter((img) => img.id !== id);
     });
   };
@@ -110,42 +196,64 @@ export function ScanPage() {
     setImages((prev) => prev.map((img) => (img.id === id ? { ...img, panelType } : img)));
   };
 
-  // Poll backend for actual processing status
+  // Poll backend for real processing status without duplicate requests or timer leaks
   useEffect(() => {
     if (!activeScanId) return;
     let cancelled = false;
 
-    const pollStatus = async () => {
-      try {
-        const detail = await scanService.getScan(activeScanId);
-        if (cancelled) return;
-        setScanDetail(detail);
+    const clearPendingTimer = () => {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
 
-        if (detail.quality && !qualityResult) {
-          setQualityResult(detail.quality);
-        } else if (!qualityResult) {
-          try {
-            const q = await scanService.getScanQuality(activeScanId);
-            if (!cancelled) setQualityResult(q);
-          } catch {
-            // Quality may not be ready yet during early stages
-          }
+    const pollStatus = async () => {
+      if (cancelled || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      try {
+        const statusRes = await scanService.getScanStatus(activeScanId);
+        if (cancelled) return;
+
+        if (statusRes.quality) {
+          setQualityResult(statusRes.quality);
         }
 
-        if (detail.status === 'FAILED') {
-          setError(detail.error_message || 'Scan processing failed on the backend.');
+        setScanDetail((prev) => ({
+          scan_id: activeScanId,
+          product_id: prev?.product_id ?? '',
+          status: statusRes.status,
+          current_stage: statusRes.current_stage,
+          error_message: statusRes.error_message,
+          processing_time_ms: statusRes.processing_time_ms,
+          quality: statusRes.quality ?? prev?.quality,
+        }));
+
+        if (TERMINAL_STATUSES.has(statusRes.status)) {
+          clearPendingTimer();
+          if (statusRes.status === 'COMPLETED') {
+            const fullDetail = await scanService.getScan(activeScanId);
+            if (!cancelled) {
+              setScanDetail(fullDetail);
+              if (fullDetail.quality) setQualityResult(fullDetail.quality);
+            }
+          } else {
+            setError(statusRes.error_message || 'Scan processing failed on the backend.');
+          }
           return;
         }
 
-        if (detail.status !== 'COMPLETED') {
-          setTimeout(() => {
-            if (!cancelled) void pollStatus();
-          }, 2000);
-        }
+        clearPendingTimer();
+        pollTimerRef.current = window.setTimeout(() => {
+          void pollStatus();
+        }, 1500);
       } catch (err) {
         if (!cancelled) {
+          clearPendingTimer();
           setError(getApiErrorMessage(err, 'Failed to fetch scan processing status.'));
         }
+      } finally {
+        pollInFlightRef.current = false;
       }
     };
 
@@ -153,12 +261,16 @@ export function ScanPage() {
 
     return () => {
       cancelled = true;
+      clearPendingTimer();
+      pollInFlightRef.current = false;
     };
-  }, [activeScanId, qualityResult]);
+  }, [activeScanId]);
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitScan = async (overridePoor: boolean) => {
     setError(null);
+    setQualityResult(null);
+    setScanDetail(null);
+    setActiveScanId(null);
 
     const validImages = images.filter((img) => !img.validationError);
     if (validImages.length === 0) {
@@ -167,7 +279,7 @@ export function ScanPage() {
     }
 
     setSubmitting(true);
-    setUploadProgress(0);
+    setUploadProgress(null);
     setImages((prev) =>
       prev.map((img) => (img.validationError ? img : { ...img, uploadStatus: 'uploading' }))
     );
@@ -180,6 +292,7 @@ export function ScanPage() {
           product_name: productName.trim() || undefined,
           panel_type: validImages[0].panelType,
           panel_types: validImages.map((img) => img.panelType),
+          allow_poor_quality: overridePoor,
         },
         (pct) => setUploadProgress(pct)
       );
@@ -187,12 +300,13 @@ export function ScanPage() {
       setImages((prev) =>
         prev.map((img) => (img.validationError ? img : { ...img, uploadStatus: 'uploaded' }))
       );
-      setActiveScanId(res.scan_id);
       setScanDetail({
         scan_id: res.scan_id,
         product_id: res.product_id,
         status: (res.status as ScanDetail['status']) || 'PROCESSING',
+        current_stage: res.current_stage || 'CHECKING_QUALITY',
       });
+      setActiveScanId(res.scan_id);
     } catch (err) {
       setImages((prev) =>
         prev.map((img) => (img.validationError ? img : { ...img, uploadStatus: 'error' }))
@@ -203,26 +317,51 @@ export function ScanPage() {
     }
   };
 
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitScan(allowPoorQuality);
+  };
+
   const getStageState = (stageKey: string): 'done' | 'active' | 'pending' | 'failed' => {
+    const stageIndex = PROCESSING_STAGES.findIndex((s) => s.key === stageKey);
+    if (submitting && !scanDetail) {
+      return stageIndex === 0 ? 'active' : 'pending';
+    }
     if (!scanDetail) return 'pending';
-    if (scanDetail.status === 'COMPLETED') return 'done';
-    if (scanDetail.status === 'FAILED') {
-      const current = scanDetail.current_stage || 'CHECKING_QUALITY';
-      return current === stageKey ? 'failed' : 'pending';
+
+    if (scanDetail.status === 'COMPLETED') {
+      return 'done';
+    }
+
+    if (
+      scanDetail.status === 'FAILED' ||
+      scanDetail.status === 'FAILED_QUALITY' ||
+      scanDetail.status === 'FAILED_OCR' ||
+      scanDetail.status === 'FAILED_EXTRACTION'
+    ) {
+      const failedIdx =
+        FAILURE_STAGE_INDEX[scanDetail.status] ??
+        STATUS_TO_STAGE_INDEX[scanDetail.current_stage || ''] ??
+        1;
+      if (stageIndex < failedIdx) return 'done';
+      if (stageIndex === failedIdx) return 'failed';
+      return 'pending';
     }
 
     const activeKey = scanDetail.current_stage || scanDetail.status;
-    const currentIndex = PROCESSING_STAGES.findIndex((s) => s.key === activeKey);
-    const stageIndex = PROCESSING_STAGES.findIndex((s) => s.key === stageKey);
+    const currentIndex =
+      STATUS_TO_STAGE_INDEX[activeKey] ?? STATUS_TO_STAGE_INDEX[scanDetail.status] ?? 1;
 
-    if (currentIndex === -1) {
-      // Generic PROCESSING status from backend
-      return stageIndex === 0 ? 'done' : stageIndex === 1 ? 'active' : 'pending';
-    }
     if (stageIndex < currentIndex) return 'done';
     if (stageIndex === currentIndex) return 'active';
     return 'pending';
   };
+
+  const hasPoorOverrideCandidate =
+    scanDetail?.status === 'FAILED_QUALITY' &&
+    Boolean(qualityResult?.images?.some((img) => img.quality_status === 'POOR')) &&
+    !allowPoorQuality &&
+    images.some((img) => !img.validationError);
 
   return (
     <div className="space-y-6">
@@ -263,7 +402,7 @@ export function ScanPage() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                 multiple
                 onChange={handleFileChange}
                 className="hidden"
@@ -271,7 +410,7 @@ export function ScanPage() {
               <input
                 ref={cameraInputRef}
                 type="file"
-                accept="image/*"
+                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                 capture="environment"
                 onChange={handleFileChange}
                 className="hidden"
@@ -280,7 +419,8 @@ export function ScanPage() {
 
             {images.length === 0 ? (
               <div className="mt-4 rounded-md border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500">
-                No images selected yet. Upload front, back, or side panels of the package.
+                No images selected yet. Upload front, back, or side panels of the package (up to{' '}
+                {uploadConfig.max_upload_files} images, max {uploadConfig.max_upload_size_mb} MB each).
               </div>
             ) : (
               <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -352,11 +492,22 @@ export function ScanPage() {
                       </span>
                       <StatusBadge status={q.quality_status} />
                     </div>
-                    <div className="grid grid-cols-3 gap-2 text-slate-600">
-                      <div>Blur: {q.blur_score}</div>
-                      <div>Glare: {q.glare_score}</div>
-                      <div>Tilt: {q.tilt_angle}°</div>
+                    <div className="flex flex-wrap gap-4 text-slate-600">
+                      <span>Blur: {q.blur_score}</span>
+                      {q.width && q.height && (
+                        <span>
+                          Size: {q.width}&times;{q.height}
+                        </span>
+                      )}
+                      {q.glare_score !== undefined && <span>Glare: {q.glare_score}</span>}
+                      {q.tilt_angle !== undefined && <span>Tilt: {q.tilt_angle}°</span>}
                     </div>
+                    {q.warning_message && (
+                      <p className="mt-2 flex items-start gap-1.5 text-amber-800">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{q.warning_message}</span>
+                      </p>
+                    )}
                   </div>
                 ))}
               </div>
@@ -417,21 +568,35 @@ export function ScanPage() {
               />
             </div>
 
+            <label className="flex items-start gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={allowPoorQuality}
+                onChange={(e) => setAllowPoorQuality(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300"
+              />
+              <span>Allow OCR on poor/blurry images (explicit quality override; rejected images still excluded)</span>
+            </label>
+
             <button
               type="submit"
               disabled={submitting || images.filter((i) => !i.validationError).length === 0}
               className="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
             >
-              {submitting ? `Uploading (${uploadProgress}%)...` : 'Submit Scan'}
+              {submitting
+                ? uploadProgress !== null
+                  ? `Uploading (${uploadProgress}%)...`
+                  : 'Uploading images...'
+                : 'Submit Scan'}
             </button>
           </div>
 
           {/* Processing Pipeline Status */}
-          {scanDetail && (
+          {(submitting || scanDetail) && (
             <div className="rounded-lg border border-slate-200 bg-white p-5">
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-slate-900">Processing Status</h2>
-                <StatusBadge status={scanDetail.status} />
+                <StatusBadge status={scanDetail?.status || 'UPLOADING'} />
               </div>
 
               <ol className="space-y-2.5 text-xs">
@@ -471,7 +636,21 @@ export function ScanPage() {
                 })}
               </ol>
 
-              {scanDetail.status === 'COMPLETED' && (
+              {hasPoorOverrideCandidate && (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setAllowPoorQuality(true);
+                    void submitScan(true);
+                  }}
+                  className="mt-4 w-full rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                >
+                  Override Poor Quality Warning &amp; Re-scan
+                </button>
+              )}
+
+              {scanDetail?.status === 'COMPLETED' && (
                 <button
                   type="button"
                   onClick={() => navigate(`/results/${scanDetail.scan_id}`)}

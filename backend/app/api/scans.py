@@ -4,7 +4,7 @@ Scan routes — /api/v1/scans
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -13,7 +13,12 @@ from backend.app.core.config import settings
 from backend.app.core.permissions import UserRole, require_roles
 from backend.app.database.session import get_db
 from backend.app.models.user import User
-from backend.app.services.scan_service import ScanService, db_compliance_to_api
+from backend.app.services.scan_service import (
+    ScanService,
+    db_compliance_to_api,
+    resolve_scan_stage,
+    run_scan_pipeline_task,
+)
 
 router = APIRouter(prefix="/scans", tags=["Scans"])
 
@@ -47,6 +52,7 @@ require_scan_access = _require_scan_access
 @router.post("/", status_code=status.HTTP_201_CREATED, include_in_schema=False)
 async def create_scan(
     request: Request,
+    background_tasks: BackgroundTasks,
     images: Optional[List[UploadFile]] = File(None, description="Product images (jpg/png/webp)"),
     file: Optional[UploadFile] = File(None, description="Single image fallback"),
     category: str = Form("food"),
@@ -55,10 +61,11 @@ async def create_scan(
     panel_types: Optional[List[str]] = Form(None),
     barcode: Optional[str] = Form(None),
     brand: Optional[str] = Form(None),
+    allow_poor_quality: bool = Form(False),
     current_user: User = Depends(require_roles(UserRole.PUBLIC)),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Submit a new product scan and run Vision -> Extraction -> Rules -> Ingredients."""
+    """Validate/store uploaded images and schedule Vision -> Extraction -> Rules -> Ingredients."""
     upload_list: List[UploadFile] = []
     if images:
         upload_list.extend(images)
@@ -68,7 +75,7 @@ async def create_scan(
     resolved_panels = list(panel_types) if panel_types else ([panel_type] if panel_type else None)
 
     service = ScanService(db)
-    scan = await service.process_scan_upload(
+    scan, saved_images, created = await service.create_scan_from_upload(
         files=upload_list,
         user_id=current_user.id,
         category=category,
@@ -77,12 +84,34 @@ async def create_scan(
         barcode=barcode,
         brand=brand,
         ip_address=_get_client_ip(request),
+        allow_poor_quality=allow_poor_quality,
+    )
+    background_tasks.add_task(
+        run_scan_pipeline_task,
+        scan_id=scan.id,
+        saved_images=saved_images,
+        allow_poor_quality=allow_poor_quality,
+        product_created=created,
+        db_bind=db.get_bind(),
     )
     return {
         "scan_id": scan.id,
         "product_id": scan.product_id or "",
         "status": scan.status.value,
+        "current_stage": resolve_scan_stage(scan),
         "message": "Scan submitted successfully",
+    }
+
+
+@router.get("/config")
+def get_scan_upload_config(
+    current_user: User = Depends(require_roles(UserRole.PUBLIC)),
+) -> Dict[str, Any]:
+    """Expose backend upload limits as the single source of truth for the frontend."""
+    return {
+        "max_upload_size_mb": settings.MAX_UPLOAD_SIZE_MB,
+        "max_upload_files": settings.MAX_UPLOAD_FILES,
+        "allowed_extensions": settings.allowed_extensions_list,
     }
 
 
@@ -136,11 +165,14 @@ def get_scan_status(
 ) -> Dict[str, Any]:
     """Poll scan processing status."""
     _, scan = _require_scan_access(scan_id, current_user, db)
+    ext_data = scan.extracted_data or {}
     return {
         "scan_id": scan.id,
         "status": scan.status.value,
+        "current_stage": resolve_scan_stage(scan),
         "compliance_status": db_compliance_to_api(scan.compliance_status),
         "violation_count": scan.violation_count,
+        "quality": ext_data.get("quality"),
         "error_message": scan.error_message,
         "processing_time_ms": scan.processing_time_ms,
     }
@@ -221,23 +253,40 @@ def get_scan_ingredients(
 def get_scan_image(
     scan_id: str,
     image_id: str,
+    current_user: User = Depends(require_roles(UserRole.PUBLIC)),
     db: Session = Depends(get_db),
 ):
-    """Serve an uploaded scan image safely for EvidenceViewer overlays."""
-    service = ScanService(db)
-    scan = service.get_scan(scan_id)
-    if not scan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    """Serve an uploaded scan image safely for authenticated, authorized users."""
+    if not image_id or "/" in image_id or "\\" in image_id or ".." in image_id or "\x00" in image_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+
+    _, scan = _require_scan_access(scan_id, current_user, db)
 
     images = (scan.extracted_data or {}).get("images", [])
-    match = next((img for img in images if img.get("image_id") == image_id), None)
-    rel_path = match.get("relative_path") if match else scan.original_image_path
-    if not rel_path:
+    match = next(
+        (img for img in images if isinstance(img, dict) and img.get("image_id") == image_id),
+        None,
+    )
+    if not match:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+
+    raw_rel = match.get("relative_path")
+    if not raw_rel or not isinstance(raw_rel, str):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+
+    norm_rel = raw_rel.replace("\\", "/")
+    rel_path = Path(norm_rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
 
     upload_root = Path(settings.UPLOAD_DIR).resolve()
     target_path = (upload_root / rel_path).resolve()
-    if not str(target_path).startswith(str(upload_root)) or not target_path.is_file():
+    is_within_root = (
+        target_path.is_relative_to(upload_root)
+        if hasattr(target_path, "is_relative_to")
+        else str(target_path).startswith(f"{upload_root}/")
+    )
+    if not is_within_root or not target_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file not found")
 
     return FileResponse(target_path)

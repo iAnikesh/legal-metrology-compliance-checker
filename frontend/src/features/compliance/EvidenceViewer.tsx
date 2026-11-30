@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 import { ComplianceStatus, ScanImageInfo } from '../../types';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { AuthenticatedImage } from '../../components/common/AuthenticatedImage';
 
 export interface OverlayBox {
   id: string;
@@ -150,7 +151,7 @@ export function EvidenceViewer({
           className="relative inline-block origin-top-left"
           style={{ width: `${zoom * 100}%` }}
         >
-          <img
+          <AuthenticatedImage
             ref={imgRef}
             src={activeImage.url}
             alt={activeImage.file_name || 'Scanned package'}

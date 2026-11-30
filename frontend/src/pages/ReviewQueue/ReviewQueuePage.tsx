@@ -8,6 +8,7 @@ import { LoadingSpinner } from '../../components/common/LoadingSpinner';
 import { ErrorBanner } from '../../components/feedback/ErrorBanner';
 import { EmptyState } from '../../components/common/EmptyState';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { AuthenticatedImage } from '../../components/common/AuthenticatedImage';
 
 export function ReviewQueuePage() {
   const { hasRole } = useAuth();
@@ -156,7 +157,7 @@ export function ReviewQueuePage() {
                     </h3>
                     <div className="grid grid-cols-2 gap-3">
                       {selectedItem.images.map((img) => (
-                        <img
+                        <AuthenticatedImage
                           key={img.image_id}
                           src={img.url}
                           alt={img.file_name || 'Product'}
