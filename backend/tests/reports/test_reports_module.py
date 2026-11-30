@@ -1,4 +1,4 @@
-"""Unit and rendering tests for app.reports (PDF, DOCX, bounding-box annotations, edge cases)."""
+"""Unit and rendering tests for backend.app.reports (PDF, DOCX, bounding-box annotations, edge cases)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,18 @@ import base64
 import hashlib
 import io
 import re
+import sys
 import zlib
 from pathlib import Path
 
 from docx import Document
 from PIL import Image
 
-from app.reports import (
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from backend.app.reports import (  # noqa: E402
     OFFICIAL_DISCLAIMER,
     BoundingBoxEvidence,
     ReportService,
