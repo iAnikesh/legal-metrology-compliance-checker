@@ -53,12 +53,12 @@ require_scan_access = _require_scan_access
 async def create_scan(
     request: Request,
     background_tasks: BackgroundTasks,
-    images: Optional[List[UploadFile]] = File(None, description="Product images (jpg/png/webp)"),
+    images: List[UploadFile] = File(default=[], description="Product images (jpg/png/webp)"),
     file: Optional[UploadFile] = File(None, description="Single image fallback"),
     category: str = Form("food"),
     product_name: Optional[str] = Form(None),
     panel_type: Optional[str] = Form(None),
-    panel_types: Optional[List[str]] = Form(None),
+    panel_types: List[str] = Form(default=[]),
     barcode: Optional[str] = Form(None),
     brand: Optional[str] = Form(None),
     allow_poor_quality: bool = Form(False),
@@ -72,7 +72,7 @@ async def create_scan(
     elif file:
         upload_list.append(file)
 
-    resolved_panels = list(panel_types) if panel_types else ([panel_type] if panel_type else None)
+    resolved_panels: Optional[List[str]] = list(panel_types) if panel_types else ([panel_type] if panel_type else None)
 
     service = ScanService(db)
     scan, saved_images, created = await service.create_scan_from_upload(

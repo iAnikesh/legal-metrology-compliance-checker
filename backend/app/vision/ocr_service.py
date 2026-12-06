@@ -63,6 +63,9 @@ class OCROutputSchema(BaseModel):
 def _prepare_paddlex_environment() -> None:
     """Configure PaddleX env vars safely before importing paddleocr."""
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+    # Work around PaddlePaddle 3.3.x PIR + oneDNN Unimplemented ConvertPirAttribute2RuntimeAttribute
+    os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "False")
+    os.environ.setdefault("FLAGS_use_mkldnn", "0")
 
     if "PADDLE_PDX_CACHE_HOME" not in os.environ:
         default_cache = Path.home() / ".paddlex"
